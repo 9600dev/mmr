@@ -276,6 +276,10 @@ short of gold and of AUDUSD, each within a limit of its own, and it was one bet 
 - What opens a position states `--confidence` (the chance that it ends with a gain after costs),
   `--thesis` (what would show that it is wrong) and `--reasoning`. Without a stop all of it counts as
   lost, and a short sale is refused. `buy`, `sell` and `options buy` are for what is held.
+- The answer to `propose` has `odds`, where the entry, the target and the stop are known: what is
+  gained and lost there, the costs, the chance that it needs for that, and, for a desk, what it comes
+  to on average by the chance that it gave. A trade that loses by the desk's own word is said to be
+  not worth an approval; nothing is refused for it, for a trade can also end in between.
 - An open trade whose stop is gone keeps every desk from opening until it has one or is closed.
   A stop that was moved to the entry gives its part of the limit back.
 - What cannot be read (the worth of the account, a rate, a price, the size of a contract) opens

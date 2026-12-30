@@ -5,7 +5,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from trader.triggers.risk_budget import A_TRADE_PCT, ALL_TRADES_PCT, PAIRS_VALUE_PCT, largest_quantity, loss_at_stop
+from trader.triggers.risk_budget import A_TRADE_PCT, ALL_TRADES_PCT, PAIRS_VALUE_PCT, chance_needed, largest_quantity, loss_at_stop
 
 USD = 1.4354                             # one of them in CAD
 WORTH = 92_000.0
@@ -53,3 +53,17 @@ def test_no_quantity_is_beyond_either_limit_and_one_lot_more_would_be(loss, valu
     if 0 < loss_at_stop(1.0, entry, stop, sells, point) < math.inf:
         more = most + lot
         assert loss_at_stop(more, entry, stop, sells, point) > loss * (1 - 1e-6) or more * entry * point > value * (1 - 1e-6)
+
+
+@pytest.mark.parametrize('gain, loss, cost, needed', [
+    (117.0, 112.5, 2.5, 0.501), (100.0, 100.0, 0.0, 0.5), (200.0, 100.0, 0.0, 1 / 3), (10.0, 100.0, 0.0, 10 / 11), (100.0, 0.0, 0.0, 0.0), (2.0, 10.0, 4.0, 14 / 12)])
+def test_the_chance_that_a_trade_needs(gain, loss, cost, needed):
+    """NVDA on 2026-12-30: 1.30 to gain and 1.25 to lose on 90 shares, at a chance of 42%. And one whose costs are more than its gain needs more than there is."""
+    assert chance_needed(gain, loss, cost) == pytest.approx(needed, abs=5e-4)
+
+
+@settings(max_examples=200, deadline=None)
+@given(st.floats(0.01, 1e6), st.floats(0.0, 1e6), st.floats(0.0, 1e4))
+def test_at_that_chance_it_comes_to_nothing(gain, loss, cost):
+    needed = chance_needed(gain, loss, cost)
+    assert needed * gain - (1 - needed) * loss - cost == pytest.approx(0.0, abs=1e-6 * (gain + loss + cost))

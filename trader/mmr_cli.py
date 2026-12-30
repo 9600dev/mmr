@@ -4884,6 +4884,48 @@ def _no_quote_note(mmr) -> Optional[str]:
     return f'made without a quote ({said[:200]}): an opening at the market, or by --amount, needs one that is live when it is approved; a limit with a --quantity does not'
 
 
+def _odds_of(mmr, args, spec, quantity, snapshot, fee) -> Dict[str, Any]:
+    """What an entry with a target and a stop gains and loses, and the chance of the target that it needs. Of a called LLM, whose
+    --confidence is that chance, also what it comes to on average by its own word: a desk sold NVDA short on 2026-12-30 at 42%, for
+    117 dollars against 108, which loses. Nothing where the figures are not there: words for whoever decides, and no refusal."""
+    from trader.common.ib_compat import num, num_or_none
+    from trader.triggers.risk_budget import chance_needed
+    target, stop, snapshot = num_or_none(spec.take_profit_price), num_or_none(spec.stop_loss_price), snapshot or {}
+    bid, ask = num_or_none(snapshot.get('bid')), num_or_none(snapshot.get('ask'))
+    entry = num_or_none(spec.limit_price) if spec.order_type == 'LIMIT' else (bid + ask) / 2 if bid and ask else num_or_none(snapshot.get('last'))
+    side = 1 if args.action.upper() == 'BUY' else -1
+    if not entry or not target or not stop or not (target - entry) * side > 0 or not (entry - stop) * side > 0:
+        return {}
+    listing, size = getattr(mmr, 'last_resolved', None), num_or_none(quantity)
+    kind, multiplier = str(args.sectype or 'STK').upper(), num_or_none(getattr(listing, 'multiplier', None))
+    point = (multiplier if kind == 'FUT' else 1.0 if kind in ('STK', 'CASH', 'CMDTY', 'CRYPTO') else None)
+    worth = size * point / (num_or_none(snapshot.get('price_magnifier')) or 1.0) if size and point else None
+    currency = str(getattr(listing, 'currency', '') or args.currency or '')
+    costs = 2 * num(fee.get('fee'), 0.0) if worth and isinstance(fee, dict) and fee.get('fee') is not None and str(fee.get('currency')) == currency else None
+    gain, loss = abs(target - entry) * (worth or 1.0), abs(entry - stop) * (worth or 1.0)
+    needed = chance_needed(gain, loss, costs or 0.0)
+    odds: Dict[str, Any] = {'chance_needed_pct': round(needed * 100, 1)}
+    if worth:
+        odds.update({'gain_at_target': round(gain, 2), 'loss_at_stop': round(loss, 2), 'costs': None if costs is None else round(costs, 2), 'currency': currency})
+    given = num(args.confidence, 0.0)
+    if str(args.source or '').startswith('desk:') and 0 < given < 1:
+        odds['chance_given_pct'] = round(given * 100, 1)
+        average = given * gain - (1 - given) * loss - (costs or 0.0)
+        if worth:
+            odds['on_average'] = round(average, 2)
+        if average <= 0:
+            odds['says'] = (f'by your own chance of {given:.0%} this trade loses' + (f' {-average:,.2f} {currency} on average' if worth else ' on average')
+                            + f' if it ends at its target or its stop: it needs {needed:.0%}. As it is it is not worth an approval: another target or stop, or no trade')
+    return odds
+
+
+def _odds_in_words(odds: Dict[str, Any]) -> str:
+    if 'gain_at_target' not in odds:
+        return f'Odds: needs a chance of {odds["chance_needed_pct"]:g}% to come out even'
+    return (f'Odds: {odds["gain_at_target"]:,.2f} to gain and {odds["loss_at_stop"]:,.2f} to lose, in {odds["currency"]}'
+            + (f', and about {odds["costs"]:,.2f} of costs' if odds['costs'] is not None else ', before costs') + f': needs a chance of {odds["chance_needed_pct"]:g}% to come out even')
+
+
 def _not_permitted_note(mmr, args) -> Optional[str]:
     """What IB said to the last order of this kind on this account. Of shares only what it said of all in a currency ("orders for
     Canadian products are not allowed", 2026-12-30): they are traded, and one of them is no word of another."""
@@ -5493,6 +5535,9 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         }
         if args.preview_fee:
             result['fee_preview'] = mmr.fee_preview_of(proposal_id)      # of the entry; the exit costs about as much again
+        odds = {} if option is not None else _odds_of(mmr, args, spec, result['quantity'], snapshot_info, result.get('fee_preview'))
+        if odds:
+            result['odds'] = odds
         if option is not None and detail:
             # The contract as IB has just confirmed it for the review block
             # (None when it did not), the pin, and the unit of `quantity`.
@@ -5503,7 +5548,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             result['quantity_unit'] = 'contracts'
         if group_warning:
             result['group_warning'] = group_warning
-        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args), _exits_note(mmr)) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
+        notes = _stated_and_not_used(args) + [note for note in (_price_unit_note(mmr, args.symbol), _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args), _exits_note(mmr), odds.get('says')) if note] + _refused_by_its_lot_or_step(mmr, args, spec)
         print(_json_dumps({"data": result, "title": f"Proposal #{proposal_id}",
                            **({'notes': notes} if notes else {})}))
         return
@@ -5523,8 +5568,11 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         summary += f' [{exit_type}]'
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
+    fee = mmr.fee_preview_of(proposal_id) if args.preview_fee else None
     if args.preview_fee:
-        _print_words(_fee_in_words(mmr.fee_preview_of(proposal_id)), 'dim')
+        _print_words(_fee_in_words(fee), 'dim')
+    if option is None and (odds := _odds_of(mmr, args, spec, args.quantity, snapshot_info, fee)):
+        _print_words(_odds_in_words(odds), 'dim')
     for note in _stated_and_not_used(args) + [_price_unit_note(mmr, args.symbol),
                                               _which_future_note(mmr, args.symbol, getattr(args, 'expiration', None)),
                                               _not_permitted_note(mmr, args), _no_quote_note(mmr), _not_held_note(mmr, args), _exits_note(mmr),

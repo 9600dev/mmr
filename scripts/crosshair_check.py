@@ -561,6 +561,7 @@ TARGETS = [
     # stop close to the entry a position beyond the account.
     "trader.triggers.risk_budget.loss_at_stop",
     "trader.triggers.risk_budget.largest_quantity",
+    "trader.triggers.risk_budget.chance_needed",
     # D16 (BUG-45, owner decision 50): which rows of ONE order number are one
     # submission's - from its own ORDER_SUBMITTED row (else from the first
     # row) up to the next submission row that is not its own. The decision

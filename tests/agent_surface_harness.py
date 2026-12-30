@@ -1214,6 +1214,7 @@ class RecordingSdk(_Recorder):
 
     def __init__(self, **answers):
         answers.setdefault('check_ib_upstream', None)
+        answers.setdefault('refused_for_want_of_permission', [])         # a read of the stored proposals, and always a list
         super().__init__(**answers)
         self._position_map: dict = {}
 

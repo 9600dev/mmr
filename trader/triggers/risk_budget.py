@@ -57,3 +57,12 @@ def largest_quantity(loss: float, value: float, entry: float, stop: Optional[flo
     most = min(loss / of_one, value / (entry * point))
     lots = math.floor(most / lot * (1 + 1e-9)) if math.isfinite(most / lot) else 0
     return float(lots * lot)
+
+
+@deal.pre(lambda gain, loss, cost: _numbers(gain, loss, cost) and gain + loss > 0)
+@deal.ensure(lambda gain, loss, cost, result: result >= 0)
+@deal.ensure(lambda gain, loss, cost, result: cost > 0 or result <= 1)
+@deal.ensure(lambda gain, loss, cost, result: abs(result * gain - (1 - result) * loss - cost) <= 1e-6 * (gain + loss + cost))
+def chance_needed(gain: float, loss: float, cost: float) -> float:
+    """The chance of its target at which a trade that ends there or at its stop comes to nothing on average. Above 1 where the costs are more than the gain."""
+    return (loss + cost) / (gain + loss)
