@@ -148,10 +148,10 @@ def test_close_all_with_no_pair_says_what_it_said(capsys, caplog):
 
 @pytest.fixture
 def quoted(monkeypatch):
-    """A desk whose pair is quoted at 0.6500 / 0.6502; what was asked is written down."""
+    """A desk whose pair is quoted at 0.6500 to 0.6580, of which the ask is a target of its own; what was asked is written down."""
     from trader.sdk import MMR
     asked = []
-    monkeypatch.setattr(MMR, 'snapshot', lambda self, symbol, **more: asked.append((symbol, more)) or {'bid': 0.65, 'ask': 0.6502})
+    monkeypatch.setattr(MMR, 'snapshot', lambda self, symbol, **more: asked.append((symbol, more)) or {'bid': 0.65, 'ask': 0.6580})
     return asked
 
 
@@ -159,7 +159,7 @@ def quoted(monkeypatch):
     ('AUDUSD --stop 0.6480', 40_000.0, [('SELL', 40_000.0, 'STP', 0.6480, 0.0)]),
     ('aud/usd --take-profit 0.6550', 40_000.0, [('SELL', 40_000.0, 'LMT', 0.0, 0.6550)]),
     ('--conid 14433401 --stop 0.6480 --take-profit 0.6550', 40_000.0, [('SELL', 40_000.0, 'STP', 0.6480, 0.0), ('SELL', 40_000.0, 'LMT', 0.0, 0.6550)]),
-    ('AUD.USD --stop 0.6530 --action BUY --quantity 5000', -20_000.0, [('BUY', 5_000.0, 'STP', 0.6530, 0.0)])])
+    ('AUD.USD --stop 0.6590 --action BUY --quantity 5000', -20_000.0, [('BUY', 5_000.0, 'STP', 0.6590, 0.0)])])
 def test_a_pair_is_protected(capsys, quoted, typed, pair, sent):
     mmr, rpc = sdk_over(_desk(pair))
     run_cli(mmr, ['protect', *typed.split()])
@@ -170,7 +170,7 @@ def test_a_pair_is_protected(capsys, quoted, typed, pair, sent):
 
 
 @pytest.mark.parametrize('typed, said', [
-    ('AUDUSD --stop 0.6510', 'at or above the market'), ('AUDUSD --stop 0.6480 --quantity 50000', 'exceeds position size 40000'),
+    ('AUDUSD --stop 0.6510', 'at or above the market (0.65)'), ('AUDUSD --stop 0.6480 --quantity 50000', 'exceeds position size 40000'),
     ('AUDUSD --stop 0.6530 --action BUY --take-profit 0.6540', 'not on the other side'), ('EURUSD --stop 1.02', 'no open position found'), ('--conid 999 --stop 1.02', 'no such position with conId 999')])
 def test_what_is_wrong_with_the_stop_of_a_pair_is_refused(capsys, quoted, typed, said):
     mmr, rpc = sdk_over(_desk())
@@ -207,3 +207,14 @@ def test_the_portfolio_says_that_a_pair_is_held_as_well(capsys, shares):
     assert 'AUD.USD: 20000 units are held short as well' in ' '.join((printed.out + printed.err).split())
     run_cli(sdk_over(_desk(pair=0))[0], ['portfolio'])
     assert not [note for note in _reply(capsys).get('notes', []) if 'AUD' in note]
+
+
+def test_what_is_left_of_changed_money_is_in_the_list_and_in_no_note(capsys):
+    """30 GBP were bought for a share in London, 13 sold again and 17 went for its costs: "17 units are held long" of an account that has none."""
+    mmr, _ = sdk_over(_desk(17.0))
+    run_cli(mmr, ['portfolio'])
+    assert 'AUD.USD' not in capsys.readouterr().out
+    run_cli(mmr, ['close-all-positions', '--yes'])
+    assert 'pairs_still_held' not in _reply(capsys)
+    run_cli(mmr, ['positions'])
+    assert 'AUD.USD' in [row['symbol'] for row in _reply(capsys)['data']]

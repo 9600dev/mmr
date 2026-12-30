@@ -13,13 +13,14 @@ import math
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Optional, Set
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 import zmq
 from ib_async.contract import Contract
 
 from trader.common.ib_compat import not_live
 from trader.messaging.clientserver import consume, unpack
+from trader.trading.position_sizing import QUOTED_APART
 
 #: What names a contract, and is kept with a trigger for the next start of the service.
 CONTRACT_FIELDS = ('conId', 'symbol', 'secType', 'exchange', 'primaryExchange', 'currency', 'multiplier',
@@ -47,12 +48,27 @@ def _positive(value: Any) -> Optional[float]:
     return number if math.isfinite(number) and number > 0 else None
 
 
+ODD_LOT = 25_000                                             # about what the interbank market takes of a currency at least
+
+
+def _without_odd_lots(ticker: Any, bid: float, ask: float) -> Tuple[Optional[float], Optional[float]]:
+    """The two sides of a pair that are far apart, without one that is an order too small for the interbank market. IB paper shows an own
+    order like that as the best price: with 2,000 AUD.USD for sale at 0.6580 the middle was 0.6535, and the market at 0.6490
+    (2026-12-29). The other side is the price then: in a market it is within a few hundredths of a percent of the middle."""
+    small_bid, small_ask = (0 < (_positive(getattr(ticker, name, None)) or 0) < ODD_LOT for name in ('bidSize', 'askSize'))
+    return (None if small_bid else bid), (None if small_ask else ask)
+
+
 def price_of(ticker: Any) -> Optional[Dict[str, Any]]:
     """``{'price', 'bid', 'ask', 'symbol'}`` of a published tick, and ``data`` and ``traded_at`` when it is not live: the last trade; for a
     currency pair and for spot metal, which have none, the middle of bid and ask. None without it: a lone bid is no price."""
     contract = getattr(ticker, 'contract', None)
     bid, ask, last = (_positive(getattr(ticker, name, None)) for name in ('bid', 'ask', 'last'))
-    price = ((bid + ask) / 2 if bid and ask and bid <= ask else None) if getattr(contract, 'secType', '') in ('CASH', 'CMDTY') else last
+    if getattr(contract, 'secType', '') == 'CASH' and bid and ask and ask - bid >= QUOTED_APART * bid:
+        bid, ask = _without_odd_lots(ticker, bid, ask)
+        price = (bid + ask) / 2 if bid and ask else bid or ask
+    else:
+        price = ((bid + ask) / 2 if bid and ask and bid <= ask else None) if getattr(contract, 'secType', '') in ('CASH', 'CMDTY') else last
     if price is None:
         return None
     old = not_live(ticker)

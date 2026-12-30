@@ -299,10 +299,14 @@ class SizingResult:
     capped_by: str = ''                   # which limit capped it, if any
 
 
+QUOTED_APART = 0.0005            # of the price: ten times and more what the two sides of a liquid pair are apart
+
+
 def discount_own_quotes(
     bid: float, ask: float, last: float,
     own_limits: list,
     tolerance: float = 0.005,
+    quoted_only: bool = False,
 ) -> tuple:
     """Drop a top-of-book side that is just our own resting limit order.
 
@@ -314,6 +318,12 @@ def discount_own_quotes(
     on this contract. A side is discarded (set to 0 = unknown, which disables
     the spread penalty rather than inventing a spread) when it equals one of
     our limits and sits more than ``tolerance`` away from ``last``.
+
+    ``quoted_only``: a currency pair or a spot metal has no last trade, and its
+    two sides are a few hundredths of a percent apart. There a side is held
+    against the other one, and is ours when it is ``QUOTED_APART`` away or more:
+    with 2,000 AUD.USD for sale at 0.6580 IB paper said 0.64897 to 0.6580 of a
+    market that was at 0.64897 to 0.64899 (2026-12-29).
 
     Returns ``(bid, ask, notes)``.
     """
@@ -329,11 +339,17 @@ def discount_own_quotes(
                 return True
         return False
 
-    away = (lambda px: last > 0 and px > 0 and abs(px - last) / last > tolerance)
-    if bid > 0 and _matches(bid, 'BUY') and away(bid):
+    def away(px: float, other: float) -> bool:
+        if last > 0:
+            return abs(px - last) / last > tolerance
+        return quoted_only and other > 0 and abs(px - other) / other >= QUOTED_APART
+
+    own_bid = bid > 0 and _matches(bid, 'BUY') and away(bid, ask)
+    own_ask = ask > 0 and _matches(ask, 'SELL') and away(ask, bid)
+    if own_bid:
         notes.append(f'bid {bid:g} is our own resting BUY limit — ignored for spread')
         bid = 0.0
-    if ask > 0 and _matches(ask, 'SELL') and away(ask):
+    if own_ask:
         notes.append(f'ask {ask:g} is our own resting SELL limit — ignored for spread')
         ask = 0.0
     return bid, ask, notes

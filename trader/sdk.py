@@ -1732,8 +1732,9 @@ class MMR:
             own = self._working_limits(working, q.get('symbol'), q.get('conId'))
             if not own:
                 continue
+            quoted_only = any(getattr(t.contract, 'secType', '') in ('CASH', 'CMDTY') and q.get('conId') and t.contract.conId == q['conId'] for t in working)
             bid, ask, notes = discount_own_quotes(_num(q.get('bid')), _num(q.get('ask')),
-                                                  _num(q.get('last')), own)
+                                                  _num(q.get('last')), own, **({'quoted_only': True} if quoted_only else {}))
             if notes:
                 if bid == 0.0:
                     q['bid'], q['bidSize'] = float('nan'), float('nan')
@@ -1741,6 +1742,15 @@ class MMR:
                     q['ask'], q['askSize'] = float('nan'), float('nan')
                 q['quote_notes'] = notes
         return quotes
+
+    def _without_own_orders(self, contract: Contract, quote: dict) -> dict:
+        """A quote of a pair without a side that is our own order. Asked where the two sides are apart: they are not, in a market."""
+        from trader.trading.position_sizing import QUOTED_APART
+        bid, ask = num_or_none(quote.get('bid')), num_or_none(quote.get('ask'))
+        if bid and ask and bid > 0 and ask < bid * (1 + QUOTED_APART):
+            return quote
+        told, = self._strip_own_quotes([{**quote, 'symbol': contract.symbol, 'conId': contract.conId}])
+        return {name: value for name, value in told.items() if name in quote or name == 'quote_notes'}
 
     def _own_working_limits(self, symbol: str, con_id=None) -> list:
         return self._working_limits(self._working_trades(), symbol, con_id)
@@ -5873,6 +5883,10 @@ class MMR:
             except Exception as ex:                          # noqa: BLE001 - the others are told all the same
                 told[number] = {'symbol': str(symbol), 'error': why(ex)}
         read = consume(self._rpc.rpc(return_type=list[dict]).get_glance(list(contracts.values()))) if contracts else []
+        if any(num_or_none(of['quote'].get('bid')) and num_or_none(of['quote'].get('ask')) for of in read):
+            quotes = self._strip_own_quotes([{**of['quote'], 'symbol': contract.symbol, 'conId': contract.conId} for contract, of in zip(contracts.values(), read)])
+            for of, quote in zip(read, quotes):
+                of['quote'] = quote if of['quote'] else {}
         for (number, contract), of in zip(contracts.items(), read):
             stated, in_words = self._unit_of(contract)
             try:                                             # how large a contract is, or that it is not known; and then not what a day of them is worth
@@ -5887,7 +5901,7 @@ class MMR:
                 continue
             notes = [*in_words, *said.pop('notes', []), *([f'the quote is {of["quote"]["market_data"]}: 15 minutes or more behind'] if of['quote'].get('market_data') else []),
                      *(['a contract is traded little until it is the nearest one: its volume of weeks and months says little'] if contract.secType == 'FUT' else []),
-                     *([] if of['quote'] else ['there is no quote of it now']), *dict.fromkeys(map(why, of['wrong']))]
+                     *([] if of['quote'] else ['there is no quote of it now']), *(of['quote'].get('quote_notes') or []), *dict.fromkeys(map(why, of['wrong']))]
             told[number] = {**self._names(contract), **stated, **said, **({'notes': notes} if notes else {})}
         return told
 
@@ -7896,7 +7910,7 @@ class MMR:
             ticker_data: Ticker = consume(
                 self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
             )
-            return {
+            return self._without_own_orders(contract, {
                 'pair': f'{base}/{quote_ccy}',
                 'bid': ticker_data.bid,
                 'bidSize': ticker_data.bidSize,
@@ -7908,7 +7922,7 @@ class MMR:
                 'low': ticker_data.low,
                 'close': ticker_data.close,
                 'time': ticker_data.time,
-            }
+            })
 
     def forex_quote(self, from_currency: str, to_currency: str, source: str = 'ib') -> dict:
         """Get the last forex quote for a currency pair.
@@ -7960,13 +7974,13 @@ class MMR:
             ticker_data: Ticker = consume(
                 self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
             )
-            return {
+            return self._without_own_orders(contract, {
                 'pair': f'{base}/{quote_ccy}',
                 'bid': ticker_data.bid,
                 'ask': ticker_data.ask,
                 'last': ticker_data.last,
                 'time': ticker_data.time,
-            }
+            })
 
     def forex_snapshot_all(self, tickers: Optional[List[str]] = None) -> pd.DataFrame:
         """Get snapshots for all forex pairs (Massive.com only)."""

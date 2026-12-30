@@ -130,7 +130,7 @@ JSON or `@FILE`, and joins may stand inside joins:
   then says. When MMR is behind, up to 20,000 prices wait in the order in which they came,
   with their times (minutes of them); if more came, that is said and what may have been
   missed is `not_known`. From 9 to 11 at one stroke is above 10 and then above 11.
-- The price is the last trade, for a currency pair the middle of bid and ask. Where
+- The price is the last trade, for a currency pair the middle of bid and ask (an order of your own under 25,000 units is not taken for a side of it). Where
   the account has no live data for an instrument it is IB's delayed one (unless
   `ib_market_data_type` says otherwise), and the event says "delayed data".
 - A trigger fires once and is gone, unless it was added with `--repeat`;
