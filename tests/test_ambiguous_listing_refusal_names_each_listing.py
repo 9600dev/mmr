@@ -86,7 +86,8 @@ def test_an_ambiguous_ticker_is_refused_naming_each_listing_and_how_to_choose(db
     with the way one is chosen. Nothing is ordered and IB is not asked (local-first, kept)."""
     service = Service(catalogue(db, asx_watch=[BHP_ASX], us_watch=[BHP_ADR]), ib=listings(BHP_ASX, BHP_ADR))
     text = refusal(lambda: sdk_for(service)._resolve_contract('BHP'))
-    assert text == f"'BHP' is more than one listing - {SYDNEY}; {NEW_YORK}. {SENTENCE} {HOW}"
+    assert text == f"'BHP' is more than one listing - {SYDNEY}; {NEW_YORK}. `--exchange ASX --currency AUD` names the first of them. {SENTENCE} {HOW}"
+    assert sdk_for(service)._resolve_contract('BHP', exchange='ASX', currency='AUD').conId == 4036812     # and they do
     assert service.orders == [] and service.ib_requests == []
 
 
@@ -99,6 +100,14 @@ def test_an_order_typed_with_an_ambiguous_ticker_is_answered_with_each_listing(d
         text = refusal(order)
         assert SYDNEY in text and NEW_YORK in text and SENTENCE in text and HOW in text
     assert service.orders == []
+
+
+def test_a_number_that_is_no_ticker_is_told_to_be_one():
+    """`glance 107113386`, eight times in ten minutes (a called LLM, 2026-12-30): the refusal above says "or by its conId"."""
+    sdk = sdk_for(Service(UniverseAccessor.__new__(UniverseAccessor), ib=listings()))
+    sdk.resolve = lambda *_, **__: []
+    assert 'A number is read as a ticker and not as a conId: name the symbol, with --exchange and --currency' in refusal(lambda: sdk._resolve_contract('107113386'))
+    assert 'conId' not in refusal(lambda: sdk._resolve_contract('NOSUCH')) and 'conId' not in refusal(lambda: sdk._resolve_contract('9999', exchange='SEHK'))
 
 
 def test_the_venue_named_is_the_listing_venue_however_the_row_is_routed(db):
@@ -145,7 +154,7 @@ def test_the_months_of_a_future_and_two_lines_on_one_venue_are_named_by_their_co
     text = refusal(lambda: sdk_for(service)._resolve_contract('ES', sec_type='FUT'))
     for month in (ES_DEC, ES_MAR, ES_JUN):
         assert f"ES on CME in USD (FUT) [conId {month['con_id']}]" in text
-    assert 'by its conId' in text
+    assert 'by its conId' in text and 'names the first of them' not in text
 
     lines = Service(catalogue(db + '.stm', watch=[STM_PARIS, STM_PARIS_LINE_2]))
     text = refusal(lambda: sdk_for(lines)._resolve_contract('STM', exchange='SBF', currency='EUR'))

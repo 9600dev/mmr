@@ -1012,6 +1012,17 @@ class MMR:
         return list(by_key.values())
 
     @staticmethod
+    def _how_the_first_is_named(matching: list) -> str:
+        """The options that name the first candidate and no other; '' where there are none (two lines of one venue, a pair, the months of
+        a future). An LLM that was told "or by its conId" asked for `glance 107113386`, which is a ticker, eight times in ten minutes."""
+        def options(definition) -> tuple:
+            return tuple(str(getattr(definition, name, '') or '').strip().upper() for name in ('primaryExchange', 'currency'))
+        first = options(matching[0])
+        if not all(first) or first[0] == 'SMART' or str(getattr(matching[0], 'secType', '')).upper() != 'STK' or [options(each) for each in matching].count(first) != 1:
+            return ''
+        return f'. `--exchange {first[0]} --currency {first[1]}` names the first of them'
+
+    @staticmethod
     def _listing_text(definition) -> str:
         """One candidate of an ambiguity refusal: ``SYMBOL on VENUE in CCY (SECTYPE) [conId N]``.
 
@@ -1088,7 +1099,9 @@ class MMR:
             whole = (f'. A currency pair is named whole: {str(symbol).upper()}{currency.upper()}'
                      if str(sec_type).upper() == 'CASH' and currency and len(str(symbol)) == 3
                      else f'. {pair_in_words(symbol)}' if str(sec_type or 'STK').upper() == 'STK' and pair_in_words(symbol)
-                     else f' ({market_in_words(symbol, exchange)})' if market_in_words(symbol, exchange) else '')
+                     else f' ({market_in_words(symbol, exchange)})' if market_in_words(symbol, exchange)
+                     else '. A number is read as a ticker and not as a conId: name the symbol, with --exchange and --currency where it has several listings'
+                     if isinstance(symbol, str) and symbol.isdigit() and len(symbol) > 5 and not exchange else '')          # no ticker has six digits
             raise ValueError(f"Could not resolve symbol: {symbol}{whole}")
 
         def matches(definition):
@@ -1122,6 +1135,7 @@ class MMR:
             # 'Ambiguous contract' to the end of the list is as it always was.
             raise ValueError(f'{symbol!r} is more than one listing - '
                              + '; '.join(self._listing_text(definition) for definition in matching)
+                             + self._how_the_first_is_named(matching)
                              + f'. Ambiguous contract {symbol!r}: conIds '
                              f'{[definition.conId for definition in matching]}; '
                              'name one listing with --exchange / --currency, or by its conId '
