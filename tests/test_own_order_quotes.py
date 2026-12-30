@@ -96,3 +96,19 @@ def test_the_market_where_others_stand_beside_us_or_that_is_at_our_price_is_left
 def test_the_limits_for_the_sizer_are_what_they_were():
     m, _ = _mmr({1: _for_sale(3543.0)})
     assert m._own_working_limits('1OZ', 9599491) == [('SELL', 3543.0)]
+
+
+def test_a_quote_of_a_batch_has_the_sizes_that_an_own_order_is_known_by():
+    """`mmr orders` asks for its quotes together, and those had no sizes: 3 1OZ for sale at 3541.50 stood there as the ask of the market,
+    while `snapshot` knew better (2026-12-30)."""
+    from ib_async import Contract
+    from trader.common.ib_compat import new_ticker
+    from trader.listeners.ibreactive import IBAIORx
+    gold = Contract(symbol='1OZ', conId=9599491, exchange='COMEX', currency='USD', secType='FUT')
+    ticker = new_ticker(gold)
+    ticker.bid, ticker.bidSize, ticker.ask, ticker.askSize, ticker.last = 3533.0, 1.0, 3541.5, 3.0, 3533.25
+    row = IBAIORx._quote_row(gold, ticker)
+    m, _ = _mmr({1: _for_sale(3541.5)}, batch=[row])
+    assert (row['bidSize'], row['askSize']) == (1.0, 3.0)
+    listed = m.orders().iloc[0]
+    assert listed['bid'] == 3533.0 and (listed['ask'] is None or math.isnan(listed['ask']))

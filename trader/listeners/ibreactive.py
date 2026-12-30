@@ -2076,6 +2076,7 @@ class IBAIORx():
             'exchange': contract.primaryExchange or contract.exchange,
             'currency': contract.currency,
             'bid': ticker.bid, 'ask': ticker.ask, 'last': ticker.last,
+            'bidSize': ticker.bidSize, 'askSize': ticker.askSize,        # by them an own order is known (``discount_own_quotes``)
             'open': ticker.open, 'high': ticker.high, 'low': ticker.low,
             'close': ticker.close, 'volume': ticker.volume, **not_live(ticker),
         }
