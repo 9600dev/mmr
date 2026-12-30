@@ -33,6 +33,7 @@ from decimal import Decimal
 import asyncio
 import contextlib
 import backoff
+import copy
 import re
 import typing
 import types
@@ -65,6 +66,11 @@ PARTIAL_WAIT = 4.0
 # without them blanked change_pct/volume in a cold `mmr scan`. Warm tickers
 # already have them, so the grace costs nothing there.
 EXTRAS_GRACE = 2.0
+# How long a stream that is asked for in place of a snapshot is given to say something
+# newer than its first bid and ask, which can be the ones of the stream before it. The
+# true ones came 18 ms after those for a future, 32 and 75 ms for two currency pairs and
+# 550 ms for spot gold (paper, 2026-12-30).
+TRUE_WITHIN = 0.8
 # HARD_WAIT: how long a request that has produced nothing at all is waited on
 # before it is given up as a TimeoutError (the default ``wait_timeout``).
 HARD_WAIT = 15.0
@@ -412,6 +418,8 @@ class IBAIORx():
         # shortable shares, and of an index: _ended_with_its_last_reader). A
         # persistent subscription takes ownership by removing this entry.
         self._shortable_readers: Dict[int, int] = {}
+        #: Instruments of which this process has ended a stream: what is asked for once of them can be old (``get_snapshot``).
+        self._stream_was_here: Set[int] = set()
         # Number of quote requests waiting for a tick of an instrument. A quote
         # for an instrument that is streaming is answered from the stream and
         # asks IB for nothing: end_stream leaves such a stream alone.
@@ -719,6 +727,7 @@ class IBAIORx():
         stream and the recovery loop re-arms nothing, minute after minute."""
         try:
             if self._has_market_data_stream(contract):
+                self.__dict__.setdefault('_stream_was_here', set()).add(hash(contract))
                 self.ib.cancelMktData(contract)
         except Exception as ex:
             logging.warning('could not cancel the previous stream for %s: %s',
@@ -751,6 +760,13 @@ class IBAIORx():
             made_at = self.__dict__.get('_stream_made_at', {}).get(hash(contract))
             return made_at is not None and asyncio.get_running_loop().time() - made_at >= PARTIAL_WAIT + EXTRAS_GRACE
         except (TypeError, ValueError, RuntimeError):
+            return False                    # an unqualified contract has no hash
+
+    def _had_a_stream(self, contract: Contract) -> bool:
+        """Has this process ended a stream of the instrument?"""
+        try:
+            return hash(contract) in self.__dict__.get('_stream_was_here', ())
+        except (TypeError, ValueError):
             return False                    # an unqualified contract has no hash
 
     def _live_ticker(self, contract: Contract):
@@ -1441,12 +1457,14 @@ class IBAIORx():
         wait_timeout: float = HARD_WAIT,
         quote_only: bool = False,
         one_of_many: bool = False,
+        in_place_of_one: bool = False,
     ) -> Ticker:
+        """``in_place_of_one``: a stream that is asked for where a snapshot would be answered with old prices. What it says first can be those."""
         # A spot FX snapshot, and one of spot metal, can have a two-sided market
         # and previous close but no last trade or volume. Waiting for those costs 4 + 2 seconds
         # on every such read. Keep the ordinary waits for other instruments
         # and for requests with extra ticks.
-        cash = snapshot and not tick_list and getattr(contract, 'secType', '') in ('CASH', 'CMDTY')
+        cash = (snapshot or in_place_of_one) and not tick_list and getattr(contract, 'secType', '') in ('CASH', 'CMDTY')
         # Nobody bids for an index, and it has no volume.
         index = not tick_list and getattr(contract, 'secType', '') == 'IND'
         import math
@@ -1476,7 +1494,8 @@ class IBAIORx():
         # only source there is; and a cancel issued on this path would end the
         # live stream itself (see the timeout branch below).
         existing, had_stream = self._live_ticker(contract)
-        if not tick_list and existing is not None and _complete(existing):
+        a_quotes_own = in_place_of_one and self._is_a_quotes_own(contract)
+        if not tick_list and existing is not None and _complete(existing) and not a_quotes_own:
             return existing
 
         # Explicitly force live market data mode (type 1) before every
@@ -1517,13 +1536,20 @@ class IBAIORx():
         _first_event: asyncio.Event = asyncio.Event()
         _complete_event: asyncio.Event = asyncio.Event()
         _extras_event: asyncio.Event = asyncio.Event()
+        _true_event: asyncio.Event = asyncio.Event()
         populated_ticker: Optional[Ticker] = None
         thrown_exception: Optional[Exception] = None
+        first_pair: Optional[tuple] = None
 
         def on_next(ticker: Ticker):
-            nonlocal populated_ticker
+            nonlocal populated_ticker, first_pair
             populated_ticker = ticker
             _first_event.set()
+            if in_place_of_one and _populated(ticker.bid) and _populated(ticker.ask):
+                first_pair = first_pair or (ticker.bid, ticker.ask)
+                # The day's volume comes with the true prices and never with the old ones.
+                if (ticker.bid, ticker.ask) != first_pair or not cash and _populated(ticker.volume):
+                    _true_event.set()
             if _complete(ticker):
                 _complete_event.set()
             if _populated(ticker.close) and (cash or index or _populated(ticker.volume)):
@@ -1535,6 +1561,7 @@ class IBAIORx():
             _first_event.set()
             _complete_event.set()
             _extras_event.set()
+            _true_event.set()
 
         def on_completed():
             logging.debug('get_snapshot() aclose')
@@ -1608,6 +1635,8 @@ class IBAIORx():
             # quote) may not tick again inside the wait. Its current state is
             # still IB's answer; without this seed the request above — which sent
             # nothing — would time out beside a ticker that has data.
+            if had_stream and not a_quotes_own:
+                _true_event.set()                            # one that has run for others: its prices are those of the market
             if had_stream and existing is not None and any(
                     _populated(x) for x in (existing.last, existing.bid, existing.ask, existing.close)):
                 on_next(existing)
@@ -1660,6 +1689,11 @@ class IBAIORx():
                     await asyncio.wait_for(_extras_event.wait(), timeout=EXTRAS_GRACE)
                 except asyncio.TimeoutError:
                     pass  # no prior close / volume for this name — return as is
+            if in_place_of_one and first_pair is not None and not _true_event.is_set():
+                try:
+                    await asyncio.wait_for(_true_event.wait(), timeout=TRUE_WITHIN)
+                except asyncio.TimeoutError:
+                    pass                    # nothing has changed since: that is the market
             observer.on_completed()
             subscription.dispose()
             if not settled:
@@ -1706,6 +1740,13 @@ class IBAIORx():
             )
             return num(result.shortableShares)
 
+    def _is_a_quotes_own(self, contract: Contract) -> bool:
+        """Is the stream one that a quote has opened for itself, a moment ago?"""
+        try:
+            return hash(contract) in self._shortable_readers
+        except (TypeError, ValueError):
+            return False
+
     @contextlib.contextmanager
     def _ended_with_its_last_reader(self, contract: Contract) -> Iterator[None]:
         """What is asked within may open the instrument's stream, for want of another way to get an answer. The last one of those who
@@ -1742,10 +1783,20 @@ class IBAIORx():
 
         An index is asked for as a stream, for as long as its first prices take: asked for once, IB sends the time of a trade (0) and no price,
         ever, and its stream has the last value and the close within 0.2 s (SPX, paper, 2026-12-29; `snapshot VIX` answered with nothing but
-        nulls, and the chain of an index had no price to be cut around)."""
+        nulls, and the chain of an index had no price to be cut around).
+
+        **So is an instrument of which a stream was ended here.** What is asked for once of it is answered by the gateway with the bid and
+        the ask that the stream had last: for some twenty seconds, and where an own order stood in the instrument that day for good, while the last
+        price goes on (measured on 2026-12-30 on shares, futures, currency pairs and spot gold, from connections of their own too; a gold desk was
+        told 3541.00 to 3541.25 at 13:00, the quote of 12:10, of a market at 3531). Nothing in such an answer says so: it has the time of the moment.
+        A new stream says the old pair once more and the true one 20 to 100 ms later, with the last price and the volume (``in_place_of_one``)."""
         if getattr(contract, 'secType', '') == 'IND' and getattr(contract, 'conId', 0):
             with self._ended_with_its_last_reader(contract):
                 return await self.__get_single_mrkt_data(contract=contract, snapshot=False, delayed=delayed, quote_only=quote_only, one_of_many=one_of_many)
+        if not delayed and self._had_a_stream(contract):
+            with self._ended_with_its_last_reader(contract):
+                told = await self.__get_single_mrkt_data(contract=contract, snapshot=False, quote_only=quote_only, one_of_many=one_of_many, in_place_of_one=True)
+                return copy.copy(told)                       # as it is now: with its last stream a Ticker ends
         return await self.__get_single_mrkt_data(
             contract=contract,
             snapshot=True,

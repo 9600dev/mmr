@@ -136,6 +136,7 @@ pycron/pycron.py ──► Cron scheduler (db_backup, data_refresh_*, data_audit
 - What a bar is made of follows the type: trades of a stock or a future, the middle of bid and ask of a currency pair and of spot metal, `AGGTRADES` of a cryptocurrency. `WhatToShow.of(sec_type)` decides it for every request.
 - A US stock's stream or history asked for on its listing exchange is that exchange's alone, about a sixth of the market: `ib_compat.whole_market_route` sends it through SMART. IB bars stored before 2026-12-23 are one exchange's.
 - An all-empty row marks a whole day without data and is written only for a day that is over.
+- After a stream of an instrument has ended, what is asked for once (`snapshot=True`) has that stream's last bid and ask, with the time of now. `IBAIORx.get_snapshot` asks for those by a short stream: never call `reqMktData(snapshot=True)` beside it.
 - A contract without an exchange is refused (321): every entry routes it through `_routed()` / `ib_compat.blank_exchange_route`.
 - Our own resting orders can be the best bid or ask on a thin name.
 
