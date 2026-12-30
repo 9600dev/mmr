@@ -429,6 +429,18 @@ def test_a_trigger_that_a_called_llm_sets_has_the_note_of_its_call(opened):
     assert added('triggers add x --signal any --expires 1h')[-1] == 'a' * 3000
 
 
+def test_the_next_call_reads_what_was_typed_and_not_what_the_gate_put_to_it(opened):
+    """A third of what a desk was told on 2026-12-30 was its own mandate, once more for each trigger that it had set."""
+    gate.leave_note(opened.path, {'signals': [{'note': 'MANDATE: gold only'}]})
+    gate.run(opened.path, 'me', 'triggers add x --signal any --expires 1h --ask "Buy?"')
+    gate.run(opened.path, 'me', 'cancel 7')
+    (added, cancelled) = (each for each in gate.Actions(opened.path).lines() if 'command' in each)
+    assert 'MANDATE' in added['command'] and '--as me' in added['command'], 'what was run is written down whole'
+    assert 'typed' not in cancelled
+    done = [{**each, 'status': 0} for each in (added, cancelled)]
+    assert runner.acted(done) == ["triggers add x --signal any --expires 1h --ask 'Buy?'", 'cancel 7']
+
+
 def test_the_runner_leaves_the_note_where_the_gate_reads_it(run, tmp_path):
     run([{**_call(1), 'signals': [{**_call(1)['signals'][0], 'note': 'MANDATE: gold only'}]}])
     left, = (tmp_path / 'me').rglob(gate.NOTE)

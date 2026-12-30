@@ -126,8 +126,8 @@ def outcome_of(answer: Answer) -> str:
 
 
 def acted(commands: List[Dict[str, Any]]) -> List[str]:
-    """The commands that were more than reading, with their status where it is not 0."""
-    return [each['command'] + ('' if each['status'] == 0 else f' [{"what it did is not known" if each["status"] in (None, "unknown") else "failed"}]')
+    """The commands that were more than reading, as they were typed, with their status where it is not 0."""
+    return [each.get('typed', each['command']) + ('' if each['status'] == 0 else f' [{"what it did is not known" if each["status"] in (None, "unknown") else "failed"}]')
             for each in commands if each.get('acts')][:30]
 
 

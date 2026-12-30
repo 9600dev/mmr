@@ -456,3 +456,25 @@ def test_the_account_is_not_told_where_that_is_wished(person, monkeypatch):
     desk = cli._Desk('me', SimpleNamespace(reader='wait:1'), None, with_account=False)
     monkeypatch.setattr(cli, '_in_full', lambda call, _agent: call)
     assert 'positions' not in desk.in_full({'call': 1})['account'] and 'positions' in cli._Desk('me', SimpleNamespace(reader='wait:1'), None).in_full({'call': 1})['account']
+
+
+@pytest.mark.parametrize('what, named', [
+    ({'symbol': 'META', 'type': 'STK', 'exchange': 'NASDAQ', 'currency': 'USD'}, 'META --exchange NASDAQ --currency USD'),
+    ({'symbol': 'BRK B', 'type': 'STK', 'exchange': 'NYSE', 'currency': 'USD'}, "'BRK B' --exchange NYSE --currency USD"),
+    ({'symbol': '1OZ', 'type': 'FUT', 'exchange': 'COMEX', 'currency': 'USD', 'last_trade': '20270127'}, '1OZ --sectype FUT --expiration 2027-01-27 --exchange COMEX --currency USD'),
+    ({'symbol': 'AUDUSD', 'type': 'CASH', 'exchange': 'IDEALPRO', 'currency': 'USD'}, 'AUDUSD --sectype CASH'),
+    ({'symbol': 'SPX', 'type': 'IND', 'exchange': 'CBOE', 'currency': 'USD'}, 'SPX --sectype IND --exchange CBOE --currency USD'),
+    ({'symbol': 'F', 'type': 'STK', 'currency': 'USD'}, 'F --currency USD'),                      # its venue is not known
+    ({'symbol': 'AUD', 'type': 'CASH', 'currency': 'USD'}, None), ({'symbol': '1OZ', 'type': 'FUT', 'currency': 'USD'}, None),
+    ({'symbol': 'F', 'type': 'OPT', 'currency': 'USD', 'strike': 14.0}, None), ({'conId': 9, 'type': 'not known'}, None)])
+def test_what_fired_is_named_as_a_command_takes_it(what, named):
+    """Every desk of 2026-12-30 lost its first commands to "is more than one listing"."""
+    event = {'kind': 'price', 'price': 9.5, 'instrument': what}
+    call = {'now': '2026-12-30T10:00:27-07:00', 'signals': [{'trigger': 'brk', 'found': [{'events': [event]}]}]}
+    document = json.loads('{' + briefing.prompt('me', call, []).partition('\n{')[2])
+    assert document['signals'][0]['found'][0]['events'][0]['instrument'] == {**what, **({'in_commands': named} if named else {})}
+    assert 'in_commands' not in what, 'what the service told stays as it is'
+    if named:
+        args = gate.read(['snapshot', *shlex.split(named)]).args
+        assert (args.symbol, args.sectype or 'STK', args.currency or '', args.expiration or '') == (
+            what['symbol'], what['type'], '' if what['type'] == 'CASH' else 'USD', '2027-01-27' if what['type'] == 'FUT' else '')

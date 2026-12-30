@@ -108,6 +108,7 @@ class Actions:
 
     def __init__(self, directory: Path):
         self.path = directory / 'actions.jsonl'
+        self.typed: List[str] = []       # the command in the words of the LLM, before the gate puts its own to it
 
     def lines(self) -> List[Dict[str, Any]]:
         lines = []
@@ -187,7 +188,7 @@ def run(directory: Path, agent: str, command: Any, only_reduces: bool = False) -
         words = shlex.split(command) if isinstance(command, str) else list(command or ())
     except ValueError as ex:
         return refused(f'the command cannot be read: {ex}')
-    words = [word for word in (words[1:] if words[:1] == ['mmr'] else words) if word != '--json']
+    words = actions.typed = [word for word in (words[1:] if words[:1] == ['mmr'] else words) if word != '--json']
     if words in ([], ['--help'], ['-h'], ['help']):
         return Ran(commands(), False)
     if words[0].startswith('-'):
@@ -236,7 +237,8 @@ def _carry_out(directory: Path, actions: Actions, said: Tuple[str, Optional[str]
     with starting(directory, shuts=False):
         if not is_open(directory):
             return refused('this call is over: nothing more is done for it')
-        number = actions.begin(command=shlex.join(words), acts=said in ACTS)
+        # What was typed stands beside what is run: with the note of the call and the desk's name in it the next call read its mandate six times.
+        number = actions.begin(command=shlex.join(words), acts=said in ACTS, **({} if actions.typed == words else {'typed': shlex.join(actions.typed)}))
         # A trigger that this call sets asks for no more than this call may do: or it could wake one that repeats the purchase.
         keeper = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', 'keep', str(directory), str(number), *words], stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -413,7 +415,7 @@ def is_held(directory: Path) -> bool:
 
 
 def done_in(directory: Path) -> List[Dict[str, Any]]:
-    """What was asked of the gate in this call: ``{command, acts, status, answer}`` or ``{command, refused}``. After the
+    """What was asked of the gate in this call: ``{command, typed, acts, status, answer}`` (``typed``: the words of the LLM, where the gate added to them) or ``{command, refused}``. After the
     gate was shut: a command without an end is waited for until it has one, or its processes are certainly gone, or
     its time is over; what is left then is killed. One whose end nobody wrote down has the status 'unknown'."""
     actions = Actions(directory)
