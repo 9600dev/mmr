@@ -127,9 +127,10 @@ def test_close_all_says_that_a_pair_is_still_held(capsys, shares):
     assert [call.con_id for call in rpc.orders()] == ([4391, 100003] if shares else [])
     assert max([place for place, call in enumerate(rpc.calls) if call in rpc.orders()], default=-1) < next(
         place for place, call in enumerate(rpc.calls) if call.method == 'get_pairs_held')                 # no close waits for it
-    run_cli(sdk_over(_desk())[0], ['close-all-positions', '--yes'], json_mode=False)
-    said = capsys.readouterr()
-    assert 'AUD.USD: 40000 units are still held' in ' '.join((said.out + said.err).split())
+    run_cli(mmr, ['close-all-positions', '--yes'], json_mode=False)
+    printed = capsys.readouterr()
+    said = ' '.join((printed.out + printed.err).split())
+    assert 'AUD.USD: 40000 units are still held' in said and ('its stop went with the other orders' in said) is shares      # with nothing to close no order is cancelled
 
 
 def test_close_all_with_no_pair_says_what_it_said(capsys, caplog):

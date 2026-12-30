@@ -6890,14 +6890,14 @@ def _status_despite_closed_output(message, success=True) -> None:
         console.on_broken_pipe()
 
 
-def _pairs_still_held(mmr) -> dict:
+def _pairs_still_held(mmr, cancelled: bool = True) -> dict:
     """What `close-all-positions` says of the currency pairs that are held: it closes none (a currency may have been bought to pay for
-    something), and it has cancelled their stops with the other orders. A line for each, and a key of the document. Never raises."""
+    something), and it has ``cancelled`` their stops with the other orders, if it came that far. A line for each, and a key of the document. Never raises."""
     held = _pairs_by_name(mmr, 'close-all-positions')
     for name, size in held.items():
         with contextlib.suppress(Exception):
-            _print_words(f'{name}: {_size_in_full(size)} units are still held. This command closes no currency pair, and its stop went with '
-                         f'the other orders: `mmr close {name}` closes it', 'yellow')
+            _print_words(f'{name}: {_size_in_full(size)} units are still held. This command closes no currency pair'
+                         + (', and its stop went with the other orders' if cancelled else '') + f': `mmr close {name}` closes it', 'yellow')
     return {'pairs_still_held': held} if held else {}
 
 
@@ -6916,14 +6916,14 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     df = mmr.portfolio()
     if df.empty:
         console.print('[dim]No positions to close.[/dim]')
-        _close_all_document([], None, [], 'No positions to close.', **_pairs_still_held(mmr))
+        _close_all_document([], None, [], 'No positions to close.', **_pairs_still_held(mmr, cancelled=False))
         return
 
     # Filter to non-zero positions
     df = df[df['position'] != 0].reset_index(drop=True)
     if df.empty:
         console.print('[dim]All positions are already flat.[/dim]')
-        _close_all_document([], None, [], 'All positions are already flat.', **_pairs_still_held(mmr))
+        _close_all_document([], None, [], 'All positions are already flat.', **_pairs_still_held(mmr, cancelled=False))
         return
 
     import shlex
