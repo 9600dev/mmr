@@ -307,6 +307,7 @@ def discount_own_quotes(
     own_limits: list,
     tolerance: float = 0.005,
     quoted_only: bool = False,
+    sizes: tuple = (0.0, 0.0),
 ) -> tuple:
     """Drop a top-of-book side that is just our own resting limit order.
 
@@ -314,7 +315,8 @@ def discount_own_quotes(
     a resting BUY 10 on F made the snapshot report bid=10 against an NBBO of
     12.39, and sizing then applied a 19% spread penalty to a liquid name.
 
-    ``own_limits`` is ``[(action, limit_price), ...]`` for our working orders
+    ``own_limits`` is ``[(action, limit_price), ...]`` for our working orders,
+    or ``[(action, limit_price, what is left of it), ...]``,
     on this contract. A side is discarded (set to 0 = unknown, which disables
     the spread penalty rather than inventing a spread) when it equals one of
     our limits and sits more than ``tolerance`` away from ``last``.
@@ -325,27 +327,38 @@ def discount_own_quotes(
     with 2,000 AUD.USD for sale at 0.6580 IB paper said 0.64897 to 0.6580 of a
     market that was at 0.64897 to 0.64899 (2026-12-29).
 
+    ``sizes``: how much is bid and asked there. Where that is no more than our own
+    orders at that price nobody else stands there, and ``QUOTED_APART`` from the last
+    trade is enough: with 3 1OZ for sale at 3543 IB paper asked 3543 for 3, of a gold
+    future that traded at 3528.25 with an ask of 3528.50 (2026-12-30): 0.42% away.
+
     Returns ``(bid, ask, notes)``.
     """
     notes: list = []
 
-    def _matches(px: float, side: str) -> bool:
-        for action, lmt in own_limits or []:
+    def _ours_at(px: float, side: str) -> Optional[float]:
+        """What is left of our orders at that price (0 where it is not stated); None where there is none."""
+        left = None
+        for action, lmt, *rest in own_limits or []:
             try:
                 lmt_f = float(lmt)
             except (TypeError, ValueError):
                 continue
             if str(action).upper() == side and lmt_f > 0 and abs(lmt_f - px) <= 1e-9 + 1e-6 * px:
-                return True
-        return False
+                left = (left or 0.0) + (float(rest[0]) if rest else 0.0)
+        return left
 
-    def away(px: float, other: float) -> bool:
+    def is_ours(px: float, side: str, other: float, size: float) -> bool:
+        left = _ours_at(px, side) if px > 0 else None
+        if left is None:
+            return False
         if last > 0:
-            return abs(px - last) / last > tolerance
+            alone = 0 < size <= left
+            return abs(px - last) / last > tolerance or (alone and abs(px - last) / last >= QUOTED_APART)
         return quoted_only and other > 0 and abs(px - other) / other >= QUOTED_APART
 
-    own_bid = bid > 0 and _matches(bid, 'BUY') and away(bid, ask)
-    own_ask = ask > 0 and _matches(ask, 'SELL') and away(ask, bid)
+    own_bid = is_ours(bid, 'BUY', ask, sizes[0])
+    own_ask = is_ours(ask, 'SELL', bid, sizes[1])
     if own_bid:
         notes.append(f'bid {bid:g} is our own resting BUY limit — ignored for spread')
         bid = 0.0

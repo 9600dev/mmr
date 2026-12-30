@@ -1718,8 +1718,9 @@ class MMR:
         return list(latest.values())
 
     @staticmethod
-    def _working_limits(trades, symbol, con_id=None) -> list:
-        """Use a symbol alone only when it identifies one contract."""
+    def _working_limits(trades, symbol, con_id=None, what_is_left: bool = False) -> list:
+        """``(action, limit)`` of each, and with ``what_is_left`` how much of it is still working. A symbol alone is used only
+        when it identifies one contract."""
         matches = [t for t in trades if t.contract.symbol == symbol]
         if con_id:
             matches = [t for t in matches if getattr(t.contract, 'conId', None) == con_id]
@@ -1729,7 +1730,8 @@ class MMR:
         for t in matches:
             price = num(getattr(t.order, 'lmtPrice', None), 0.0)
             if price and price < 1e300:
-                limits.append((t.order.action, price))
+                left = num(getattr(getattr(t, 'orderStatus', None), 'remaining', None), 0.0) or num(getattr(t.order, 'totalQuantity', None), 0.0)
+                limits.append((t.order.action, price, left) if what_is_left else (t.order.action, price))
         return limits
 
     def _strip_own_quotes(self, quotes: list, *, working=None) -> list:
@@ -1759,12 +1761,13 @@ class MMR:
             return f if math.isfinite(f) else 0.0
 
         for q in quotes:
-            own = self._working_limits(working, q.get('symbol'), q.get('conId'))
+            own = self._working_limits(working, q.get('symbol'), q.get('conId'), what_is_left=True)
             if not own:
                 continue
             quoted_only = any(getattr(t.contract, 'secType', '') in ('CASH', 'CMDTY') and q.get('conId') and t.contract.conId == q['conId'] for t in working)
             bid, ask, notes = discount_own_quotes(_num(q.get('bid')), _num(q.get('ask')),
-                                                  _num(q.get('last')), own, **({'quoted_only': True} if quoted_only else {}))
+                                                  _num(q.get('last')), own, sizes=(_num(q.get('bidSize')), _num(q.get('askSize'))),
+                                                  **({'quoted_only': True} if quoted_only else {}))
             if notes:
                 if bid == 0.0:
                     q['bid'], q['bidSize'] = float('nan'), float('nan')

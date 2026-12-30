@@ -57,3 +57,42 @@ def test_orders_view_uses_live_quotes_and_hides_own_bid():
     assert row['bid'] is None or (isinstance(row['bid'], float) and math.isnan(row['bid']))
     assert row['ask'] == 12.57
     assert rpc.get_snapshots_batch.call_args[0][1] is False      # live, not delayed
+
+
+def _gold(bid_size=2.0, ask=3543.0, ask_size=3.0, last=3528.25):
+    return {'symbol': '1OZ', 'conId': 9599491, 'bid': 3528.0, 'bidSize': bid_size, 'ask': ask, 'askSize': ask_size, 'last': last}
+
+
+def _for_sale(lmt, left=3.0, whole=3.0, oid=1):
+    (trade,) = _trade('1OZ', 'SELL', lmt, oid=oid)
+    trade.orderStatus.remaining, trade.order.totalQuantity = left, whole
+    return [trade]
+
+
+def test_our_order_that_stands_there_alone_is_not_the_market_close_to_the_last_trade_either():
+    """3 1OZ for sale at 3543 on 2026-12-30: the trader's connection had 3528.00 to 3543.00, 3 asked, and another connection 3528.00 to 3528.50.
+    0.42% from the last trade, and the bound is half a percent."""
+    m, _ = _mmr({1: _for_sale(3543.0)})
+    q = m._strip_own_quotes([_gold()])[0]
+    assert math.isnan(q['ask']) and math.isnan(q['askSize']) and (q['bid'], q['bidSize']) == (3528.0, 2.0)
+    assert q['quote_notes'] == ['ask 3543 is our own resting SELL limit — ignored for spread']
+
+
+def test_two_of_ours_at_one_price_are_counted_together_and_what_is_filled_is_not():
+    both = {1: _for_sale(3543.0, left=1.0), 2: _for_sale(3543.0, left=2.0, oid=2)}
+    assert math.isnan(_mmr(both)[0]._strip_own_quotes([_gold(ask_size=3.0)])[0]['ask'])
+    assert _mmr({1: _for_sale(3543.0, left=2.0)})[0]._strip_own_quotes([_gold(ask_size=3.0)])[0]['ask'] == 3543.0
+
+
+def test_the_market_where_others_stand_beside_us_or_that_is_at_our_price_is_left_as_it_is():
+    m, _ = _mmr({1: _for_sale(3543.0)})
+    for quote in (_gold(ask_size=24.0),                      # others ask that price too
+                  _gold(ask_size=0.0), _gold(ask_size=float('nan')),        # how much is asked is not known
+                  _gold(last=3542.0),                        # the last trade was there: 0.03% away
+                  _gold(ask=3543.25)):
+        assert m._strip_own_quotes([dict(quote)])[0]['ask'] == quote['ask']
+
+
+def test_the_limits_for_the_sizer_are_what_they_were():
+    m, _ = _mmr({1: _for_sale(3543.0)})
+    assert m._own_working_limits('1OZ', 9599491) == [('SELL', 3543.0)]
