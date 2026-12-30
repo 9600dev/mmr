@@ -150,6 +150,11 @@ _INFO_MESSAGES = (
     # Any other state - above all "state: Filled", a cancel that lost the
     # race with a fill - stays ERROR.
     (10148, 'cannot be cancelled, state: Cancelled'),
+    # The same second cancel, a moment earlier: IB is still ending the other
+    # leg, so a cancel of it is already on its way. Its answer comes after this
+    # line (202, or the fill that won). Seen each time a stop and a target were
+    # replaced or closed together (three on the paper account, 2026-12-29).
+    (10148, 'cannot be cancelled, state: PendingCancel'),
 )
 
 # IB's notice that an order sent outside trading hours is HELD until the venue
@@ -197,8 +202,8 @@ def is_live_order_notice(code: Any, message: Any = '') -> bool:
       will be routed as an odd lot order": it was accepted and is small.
 
     It is deliberately NOT ``ib_log_level(...) < ERROR``. 202 (a confirmed
-    cancel, DEBUG) and 10148 "cannot be cancelled, state: Cancelled" (INFO)
-    are quiet in the log and say nothing about an order being alive.
+    cancel, DEBUG) and 10148 "cannot be cancelled, state: Cancelled" or
+    "state: PendingCancel" (INFO) are quiet in the log and say nothing about an order being alive.
 
     Every other code, a 399 with any other text, and a code that is not a
     number are NOT known to be notices: the answer is False and the caller

@@ -140,6 +140,7 @@ class TestTheTable:
     @pytest.mark.parametrize('code, text, level', [
         (202, 'Order Canceled - reason:', logging.DEBUG),
         (10148, ALREADY_CANCELLED, logging.INFO),
+        (10148, 'OrderId 7 that needs to be cancelled cannot be cancelled, state: PendingCancel.', logging.INFO),
         (162, 'Historical Market Data Service error message:API scanner subscription cancelled: 1054', logging.INFO),
         (365, 'No scanner subscription found for ticker id:1053', logging.INFO),
         (10089, 'Requested market data requires additional subscription for API.', logging.WARNING),

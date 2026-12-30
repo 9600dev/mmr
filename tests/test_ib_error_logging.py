@@ -65,6 +65,16 @@ def test_cancelling_an_order_that_is_already_cancelled_is_info():
     assert ib_log_level(10148, already) == logging.INFO
 
 
+def test_cancelling_an_order_whose_cancel_is_already_on_its_way_is_info():
+    """2026-12-29: the same second cancel, told a moment earlier. IB was still
+    ending the stop that goes with a cancelled target, and answered ours with
+    "state: PendingCancel"; 202 followed 0.2 s later."""
+    under_way = 'OrderId 2476 that needs to be cancelled cannot be cancelled, state: PendingCancel.'
+    assert ib_log_level(10148, under_way) == logging.INFO
+    for still_working in ('Submitted', 'PreSubmitted', 'PendingSubmit', 'Inactive'):
+        assert ib_log_level(10148, under_way.replace('PendingCancel', still_working)) == logging.ERROR
+
+
 def test_a_cancel_that_lost_the_race_with_a_fill_is_still_an_error():
     assert ib_log_level(10148, 'OrderId 2476 that needs to be cancelled cannot be cancelled, state: Filled.') == logging.ERROR
     assert ib_log_level(10148, 'OrderId 2476 that needs to be cancelled is not found.') == logging.ERROR
