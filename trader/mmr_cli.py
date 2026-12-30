@@ -7438,6 +7438,32 @@ def _derivatives_on(symbol: str, frame) -> Dict[int, str]:
                              str(row['symbol']))}
 
 
+def _pair_as_held(mmr: MMR, portfolio, symbol: str, con_id: Optional[int]) -> tuple:
+    """(positions, name): the one row of a currency pair that is held, in the form of the portfolio, which has none of it; else both as they are. The
+    trader is asked when the portfolio does not have what was named, and that is a conId or has the form of a pair. What the pair
+    is worth now is the middle of its bid and ask; where that is not known a stop is not judged, and is refused without --force."""
+    if not portfolio.empty and (con_id is not None and 'conId' in portfolio.columns and (portfolio['conId'] == con_id).any()
+                                or con_id is None and (portfolio['symbol'] == symbol).any()):
+        return portfolio, symbol
+    if con_id is None and not pair_in_words(symbol.replace('.', '')):
+        return portfolio, symbol
+    try:
+        pairs = mmr.pairs_held()
+        row = pairs[:0] if pairs.empty else pairs[pairs['conId'] == con_id] if con_id is not None else rows_named(pairs, symbol)
+    except Exception as ex:
+        logging.warning('protect: the trader could not say which currency pairs are held (%s: %s)', type(ex).__name__, ex)
+        return portfolio, symbol
+    if len(row) != 1:
+        return portfolio, symbol
+    middle = None
+    try:
+        quote = mmr.snapshot(str(row.iloc[0]['symbol']).replace('.', ''), sec_type='CASH')
+        middle = (float(quote['bid']) + float(quote['ask'])) / 2 if quote.get('bid') and quote.get('ask') else None
+    except Exception as ex:
+        logging.warning('protect: the price of %s could not be read (%s: %s)', row.iloc[0]['symbol'], type(ex).__name__, ex)
+    return row.assign(mktPrice=middle), str(row.iloc[0]['symbol'])
+
+
 def _handle_protect(mmr: MMR, args: argparse.Namespace):
     symbol = args.symbol or ''
     wanted = getattr(args, 'conid', None)
@@ -7463,7 +7489,7 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
     mark = None
     held_as = 'STK'
     currency = args.currency
-    df = mmr.portfolio()
+    df, symbol = _pair_as_held(mmr, mmr.portfolio(), symbol, wanted)
     if wanted is not None:
         named = df[df['conId'] == wanted] if not df.empty and 'conId' in df.columns else df[:0]
         if named.empty or symbol not in ('', str(named.iloc[0]['symbol']), str(named.iloc[0]['symbol']).split()[0]):

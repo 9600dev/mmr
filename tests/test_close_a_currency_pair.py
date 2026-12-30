@@ -141,3 +141,53 @@ def test_close_all_with_no_pair_says_what_it_said(capsys, caplog):
     run_cli(sdk_over(desk)[0], ['close-all-positions', '--yes'])
     said = capsys.readouterr().out                            # the log of a test is written there too
     assert 'pairs_still_held' not in said and '"success": true' in said and 'could not be read' in caplog.text
+
+
+# ── its stop is moved like that of a share: `protect AUDUSD --stop S --take-profit T` ──
+
+@pytest.fixture
+def quoted(monkeypatch):
+    """A desk whose pair is quoted at 0.6500 / 0.6502; what was asked is written down."""
+    from trader.sdk import MMR
+    asked = []
+    monkeypatch.setattr(MMR, 'snapshot', lambda self, symbol, **more: asked.append((symbol, more)) or {'bid': 0.65, 'ask': 0.6502})
+    return asked
+
+
+@pytest.mark.parametrize('typed, pair, sent', [
+    ('AUDUSD --stop 0.6480', 40_000.0, [('SELL', 40_000.0, 'STP', 0.6480, 0.0)]),
+    ('aud/usd --take-profit 0.6550', 40_000.0, [('SELL', 40_000.0, 'LMT', 0.0, 0.6550)]),
+    ('--conid 14433401 --stop 0.6480 --take-profit 0.6550', 40_000.0, [('SELL', 40_000.0, 'STP', 0.6480, 0.0), ('SELL', 40_000.0, 'LMT', 0.0, 0.6550)]),
+    ('AUD.USD --stop 0.6530 --action BUY --quantity 5000', -20_000.0, [('BUY', 5_000.0, 'STP', 0.6530, 0.0)])])
+def test_a_pair_is_protected(capsys, quoted, typed, pair, sent):
+    mmr, rpc = sdk_over(_desk(pair))
+    run_cli(mmr, ['protect', *typed.split()])
+    orders = rpc.sent('place_standalone_order')
+    assert [(o['action'], o['quantity'], o['order_type'], o['aux_price'], o['limit_price']) for o in orders] == sent
+    assert {(o.con_id, o['contract'].secType, o['contract'].exchange) for o in orders} == {(14433401, 'CASH', 'IDEALPRO')}
+    assert _reply(capsys)['success'] is True and quoted == [('AUDUSD', {'sec_type': 'CASH'})]
+
+
+@pytest.mark.parametrize('typed, said', [
+    ('AUDUSD --stop 0.6510', 'at or above the market'), ('AUDUSD --stop 0.6480 --quantity 50000', 'exceeds position size 40000'),
+    ('AUDUSD --stop 0.6530 --action BUY --take-profit 0.6540', 'not on the other side'), ('EURUSD --stop 1.02', 'no open position found'), ('--conid 999 --stop 1.02', 'no such position with conId 999')])
+def test_what_is_wrong_with_the_stop_of_a_pair_is_refused(capsys, quoted, typed, said):
+    mmr, rpc = sdk_over(_desk())
+    run_cli(mmr, ['protect', *typed.split()])
+    assert rpc.orders() == [] and said in _reply(capsys)['message']
+
+
+def test_a_pair_whose_price_is_not_known_is_protected_by_force_alone(capsys, monkeypatch):
+    from trader.sdk import MMR
+    monkeypatch.setattr(MMR, 'snapshot', lambda self, symbol, **more: {'bid': float('nan'), 'ask': 0.65})
+    for force, orders in (([], 0), (['--force'], 1)):
+        mmr, rpc = sdk_over(_desk())
+        run_cli(mmr, ['protect', 'AUDUSD', '--stop', '0.6480', *force])
+        assert len(rpc.orders()) == orders and _reply(capsys)['success'] is bool(orders)
+
+
+def test_the_protection_of_a_share_asks_for_no_pair(capsys, quoted):
+    mmr, rpc = sdk_over(_desk())
+    run_cli(mmr, ['protect', 'AMD', '--stop', '190'])
+    run_cli(mmr, ['protect', 'NOSUCH', '--stop', '190'])
+    assert rpc.sent('get_pairs_held') == [] and quoted == [] and len(rpc.sent('place_standalone_order')) == 1
