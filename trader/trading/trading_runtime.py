@@ -79,6 +79,7 @@ from trader.trading.executioner import POSITION_UNREAD, OpeningPositionUnreadErr
 from trader.trading.executioner import take_cuts, value_of_an_opening
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
+from decimal import Decimal
 from typing import Any, Callable, cast, Dict, Iterator, List, NamedTuple, Optional, Tuple, Union
 
 import asyncio
@@ -4373,13 +4374,7 @@ class Trader():
     def _held_of_a_pair(self, conid: int, told: float) -> float:
         """What is held of the pair, where IBKR's list says ``told``. Never raises: what cannot be told is IBKR's word."""
         try:
-            rows = [row for row in self.order_tracker.marked_snapshot() if row['conId'] == conid and row['account'] == self.ib_account]
-            orders = tuple(pair_holding.OwnOrder(
-                {'BUY': True, 'SELL': False}[row['action']], float(row['filled']),
-                bool(row.get('fillQuantityKnown', True)) and not row.get('identityAmbiguous') and (row['status'] in self._TERMINAL_STATUSES or bool(row['observedSinceReplay'])),
-                dt.datetime.fromisoformat((row.get('execution') or {}).get('time') or row['observed_at']).timestamp())
-                for row in rows)
-            return pair_holding.held(told, orders)
+            return pair_holding.held(told, self._own_orders_of(conid))
         except Exception as ex:
             logging.warning("what is held of the currency pair conId %s could not be told from this service's own orders (%s); IBKR's list is "
                             'taken, which leaves out the first trade in it', conid, _named(ex))
@@ -12620,6 +12615,41 @@ class Trader():
         except Exception as ex:
             logging.warning('ib.positions() failed, using cache: %s', ex)
         return self._pairs_as_filled([p for p in self.portfolio.get_positions() if p.account == self.ib_account])
+
+    def _own_orders_of(self, conid: int) -> Tuple[pair_holding.OwnOrder, ...]:
+        rows = [row for row in self.order_tracker.marked_snapshot() if row['conId'] == conid and row['account'] == self.ib_account]
+        return tuple(pair_holding.OwnOrder(
+            {'BUY': True, 'SELL': False}[row['action']], float(row['filled']),
+            bool(row.get('fillQuantityKnown', True)) and not row.get('identityAmbiguous') and (row['status'] in self._TERMINAL_STATUSES or bool(row['observedSinceReplay'])),
+            dt.datetime.fromisoformat((row.get('execution') or {}).get('time') or row['observed_at']).timestamp(),
+            float(row.get('avgFillPrice') or 0.0)) for row in rows)
+
+    async def pairs_held(self) -> List[Position]:
+        """The currency pairs that are held, as rows of the list of positions: those that IBKR's list has, and those it leaves out (the first
+        trade in a pair, and all of them after a night), as this service's own fills say. For what a person is shown and closes by hand:
+        ``get_positions`` is as it was, and nothing that judges an order asks this. A pair that cannot be named is an ERROR line."""
+        positions = self.get_positions()
+        said = [row for row in positions if str(getattr(row.contract, 'secType', '') or '').upper() == 'CASH']
+        listed = {int(row.contract.conId or 0) for row in positions}
+        named = {row['conId']: row['symbol'] for row in self.order_tracker.marked_snapshot()
+                 if row['account'] == self.ib_account and row['filled'] and row['conId'] not in listed}
+        for conid, symbol in named.items():
+            # The record has no type of what it traded: a base currency is three letters, and which of them are pairs IBKR says, once.
+            if len(symbol) != 3 or not (size := self._held_of_a_pair(conid, 0.0)):
+                continue
+            kinds: Dict[int, Optional[Contract]] = self.__dict__.setdefault('_what_is_a_pair', {})
+            if conid not in kinds:
+                try:
+                    details = await contract_details_within(self.client.ib, Contract(conId=conid))
+                except Exception as ex:
+                    logging.error('%s of %s (conId %s) are held by the own fills, if it is a currency pair, and are not in the list of positions: '
+                                  'IBKR could not be asked what it is (%s)', size, symbol, conid, _named(ex))
+                    continue
+                kinds[conid] = next((each.contract for each in details or [] if each.contract.secType == 'CASH' and each.contract.conId == conid), None)
+            if (contract := kinds[conid]) is not None:
+                cost = pair_holding.average_cost(self._own_orders_of(conid)) or 0.0
+                said.append(Position(self.ib_account, contract, Decimal(str(size)), Decimal(str(cost))))
+        return said
 
     def _exit_report_fields(self, trade) -> dict:
         """What the report on working exits larger than the position reads

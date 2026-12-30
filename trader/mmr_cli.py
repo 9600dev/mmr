@@ -30,7 +30,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
 from trader.common.first_word import as_ib_has_them, refusals_among
-from trader.sdk import MMR, figure_in_full, market_in_words, pair_in_words, resize_bound_refusal
+from trader.sdk import MMR, figure_in_full, market_in_words, pair_in_words, resize_bound_refusal, rows_named
 from trader.trading.not_permitted import in_words, words_of_ib
 from trader.trading.pair_rate import BEFORE_THE_DOLLAR, dollar_pair, DOLLAR, NO_CURRENCY_OF_THE_ACCOUNT
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
@@ -3709,7 +3709,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 print_portfolio_cards(df, title='Portfolio', notes=notes)
 
         elif cmd in ('positions', 'pos'):
-            df = mmr.positions()
+            df = mmr.positions_with_pairs()
             if not df.empty:
                 df.insert(0, '#', range(1, len(df) + 1))
             print_df(df, title='Positions')
@@ -6459,14 +6459,20 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     portfolio_row = None    # the size the portfolio row states, when the summary lists one
     positions_row = None    # the size the positions read states, when it was asked and lists one
     positions_said = ''     # what the positions read answered, when that was no number either
+    unit = 'shares'
     derivatives: Dict[int, str] = {}        # options and futures ON the name asked for: conId -> IB's name of it
     df = mmr.portfolio()
-    for reader, frame in (('portfolio', df), ('positions', None)):
+    for reader, frame in (('portfolio', df), ('positions', None), ('pairs', None)):
+        if reader == 'pairs' and (portfolio_row is not None or positions_row is not None or positions_said):
+            break                               # what was named is no pair that IBKR leaves out of both
         if frame is None:
             try:
-                frame = mmr.positions()
+                frame = mmr.positions() if reader == 'positions' else mmr.pairs_held()
             except Exception as ex:
-                positions_said = f'the positions report could not be read ({type(ex).__name__}: {ex})'
+                if reader == 'pairs':
+                    logging.warning('close %s: the trader could not say which currency pairs are held besides (%s: %s)', symbol or con_id, type(ex).__name__, ex)
+                else:
+                    positions_said = f'the positions report could not be read ({type(ex).__name__}: {ex})'
                 continue
         if frame.empty or 'symbol' not in frame.columns:
             continue
@@ -6475,7 +6481,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         if con_id is not None and 'conId' in frame.columns:
             match = frame[frame['conId'].astype('int64') == int(con_id)]
         else:
-            match = frame[frame['symbol'] == symbol]
+            match = rows_named(frame, symbol)
             if 'conId' in frame.columns and match['conId'].nunique() > 1:
                 # Two listings share this ticker. Picking the first row closes
                 # one of them at market on a coin toss.
@@ -6485,6 +6491,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             row0 = match.iloc[0]
             size = float(row0['position'])
             symbol = str(row0['symbol'])
+            unit = _unit_of(row0)
             if 'conId' in frame.columns and row0.get('conId'):
                 con_id = int(row0['conId'])
             if reader == 'portfolio':
@@ -6544,7 +6551,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         _print_words(size_note, 'yellow')
     # The size asked about, and reported below, is the size sent - every digit
     # of it (``_size_in_full`` cannot raise: it runs before the order goes out).
-    ok = _confirm(f'Close {symbol} ({_size_in_full(close_qty)} shares) at market? [y/N] ', args.yes)
+    ok = _confirm(f'Close {symbol} ({_size_in_full(close_qty)} {unit}) at market? [y/N] ', args.yes)
     if ok is None:
         print_status(f'close {symbol}: confirmation required — pass --yes for non-interactive use',
                      success=False)
@@ -6860,6 +6867,20 @@ def _status_despite_closed_output(message, success=True) -> None:
         console.on_broken_pipe()
 
 
+def _pairs_still_held(mmr) -> dict:
+    """What `close-all-positions` says of the currency pairs that are held: it closes none (a currency may have been bought to pay for
+    something), and it has cancelled their stops with the other orders. A line for each, and a key of the document. Never raises."""
+    try:
+        held = {str(row['symbol']): float(row['position']) for _, row in mmr.pairs_held().iterrows()} if hasattr(mmr, 'pairs_held') else {}
+        for name, size in held.items():
+            _print_words(f'{name}: {_size_in_full(size)} units are still held. This command closes no currency pair, and its stop went with '
+                         f'the other orders: `mmr close {name}` closes it', 'yellow')
+        return {'pairs_still_held': held} if held else {}
+    except Exception as ex:
+        logging.warning('close-all-positions: which currency pairs are still held could not be read (%s: %s)', type(ex).__name__, ex)
+        return {}
+
+
 @_closed_output_ends_nothing_after_consent
 def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     global _finish_despite_closed_output
@@ -6875,14 +6896,14 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     df = mmr.portfolio()
     if df.empty:
         console.print('[dim]No positions to close.[/dim]')
-        _close_all_document([], None, [], 'No positions to close.')
+        _close_all_document([], None, [], 'No positions to close.', **_pairs_still_held(mmr))
         return
 
     # Filter to non-zero positions
     df = df[df['position'] != 0].reset_index(drop=True)
     if df.empty:
         console.print('[dim]All positions are already flat.[/dim]')
-        _close_all_document([], None, [], 'All positions are already flat.')
+        _close_all_document([], None, [], 'All positions are already flat.', **_pairs_still_held(mmr))
         return
 
     import shlex
@@ -7056,6 +7077,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     closes_said = (f'close-all-positions: {len(not_confirmed)} of {len(df)} position(s) NOT confirmed closed: '
                    f'{", ".join(not_confirmed)}. Check `mmr orders` and `mmr portfolio` before closing again.'
                    ) if not_confirmed else ''
+    pairs_held = _pairs_still_held(mmr)         # after the last close: no close waits for it
     if not cancel_raised:
         if _json_mode:
             # ONE document: `print_status` would print a second one (BUG-358).
@@ -7066,7 +7088,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
             try:
                 _close_all_document(records, cancel_report, not_confirmed,
                                     closes_said or f'close-all-positions: the close of each of {len(df)} '
-                                                   f'position(s) was sent')
+                                                   f'position(s) was sent', **pairs_held)
                 sys.stdout.flush()
             except OSError:                      # BrokenPipeError is one
                 console.on_broken_pipe()
@@ -7105,7 +7127,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
             pass
         else:
             try:
-                _close_all_document(records, cancel_report, not_confirmed, said, success=False)
+                _close_all_document(records, cancel_report, not_confirmed, said, success=False, **pairs_held)
                 sys.stdout.flush()
             except OSError:                      # BrokenPipeError is one
                 console.on_broken_pipe()
@@ -7398,16 +7420,16 @@ def _unit_of(row) -> str:
 
 
 def _derivatives_on(symbol: str, frame) -> Dict[int, str]:
-    """The options and futures held ON a name, conId -> IB's name of it: IB lists them under a name
-    of their own (`F     270115C00014000`, `METF7`), which nobody types. For words only."""
+    """The options, futures and currency pairs held ON a name, conId -> IB's name of it: IB lists them under a name
+    of their own (`F     270115C00014000`, `METF7`, `AUD.USD`), which nobody types. For words only."""
     import re
     from trader.trading.close_order import finite_size
     if frame is None or frame.empty or not {'symbol', 'secType', 'conId', 'position'} <= set(frame.columns):
         return {}
     return {int(row['conId']): ' '.join(str(row['symbol']).split()) for _, row in frame.iterrows()
-            if str(row['secType']) in ('OPT', 'FOP', 'FUT') and finite_size(row['position'])
-            # A future is its name, the letter of its month and one or two digits of the year.
-            and re.fullmatch(re.escape(symbol) + ('[FGHJKMNQUVXZ][0-9]{1,2}' if row['secType'] == 'FUT' else ' .*'),
+            if str(row['secType']) in ('OPT', 'FOP', 'FUT', 'CASH') and finite_size(row['position'])
+            # A future is its name, the letter of its month and one or two digits of the year; a currency pair is AUD.USD.
+            and re.fullmatch(re.escape(symbol) + {'FUT': '[FGHJKMNQUVXZ][0-9]{1,2}', 'CASH': '[.].*'}.get(str(row['secType']), ' .*'),
                              str(row['symbol']))}
 
 

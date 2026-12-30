@@ -216,7 +216,7 @@ def test_simple_json_reads_are_guarded_and_match_full_positions(monkeypatch):
     from trader.cli_front import _simple_read
 
     positions = [Position('A', CALL, -1, 14.12345678901), Position('A', STOCK, 2, 12.3)]
-    service = TraderServiceApi(SimpleNamespace(get_positions=lambda: positions))
+    service = TraderServiceApi(SimpleNamespace(get_positions=lambda: positions, pairs_held=AsyncMock(return_value=[])))
     records = asyncio.run(service.get_position_records())
     frame = MMR.position_frame(positions)
     frame.insert(0, '#', [1, 2])

@@ -2,15 +2,17 @@
 
 The numbers are those of the paper account on 2026-12-27: IBKR's list of positions left out the first trade in each pair."""
 import itertools
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 
 import deal
 import pytest
 from hypothesis import given, strategies as st
-from ib_async import Contract, Order, OrderStatus, Position, Stock, Trade
+from ib_async import Contract, ContractDetails, Order, OrderStatus, Position, Stock, Trade
 
 from tests.test_account_pnl_contract import ACCOUNT, account_trader, prepare_order_path, subscribe     # noqa: F401 - a fixture
+from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import order_lifecycle, pair_holding
 from trader.trading.pair_holding import OwnOrder, checked_held, net_of
 from trader.trading.proposal import ExecutionSpec
@@ -92,7 +94,7 @@ MINUTE = itertools.count()
 
 
 def row(contract, action, filled, status='Filled', seen=True, account=ACCOUNT, **more):
-    return {'conId': contract.conId, 'account': account, 'action': action, 'filled': filled, 'status': status, 'fillQuantityKnown': True, 'observedSinceReplay': seen,
+    return {'conId': contract.conId, 'symbol': contract.symbol, 'account': account, 'action': action, 'filled': filled, 'status': status, 'fillQuantityKnown': True, 'observedSinceReplay': seen,
             'observed_at': f'2026-12-28T06:{next(MINUTE) % 60:02d}:00+00:00', **more}
 
 
@@ -190,3 +192,86 @@ def test_an_order_on_a_pair_waits_for_no_report(trader):
     trader._note_a_pair(AUDUSD)
     trader._picture_of = lambda conid: pytest.fail('asked')
     assert trader._report_behind_until(AUDUSD.conId) is None
+
+
+# ── the pairs that are held, those that IBKR's list does not have too (``Trader.pairs_held``): for what a person is shown, and closes ──
+
+GOLD = Contract(secType='FUT', symbol='1OZ', currency='USD', exchange='COMEX', conId=765079312)
+
+
+@pytest.fixture
+def told(trader):
+    """IBKR, asked what a conId is; what it was asked is written down."""
+    trader.asked, trader.answers = [], {AUDUSD.conId: AUDUSD, EURUSD.conId: EURUSD, 7: Stock('ARM', 'SMART', 'USD', conId=7), GOLD.conId: GOLD}
+
+    async def details(wanted):
+        trader.asked.append(wanted.conId)
+        answer = trader.answers[wanted.conId]
+        if isinstance(answer, Exception):
+            raise answer
+        return [ContractDetails(contract=answer)] if answer else []
+    trader.client.ib.reqContractDetailsAsync = details
+    return trader
+
+
+def _named(rows):
+    return [(said.account, said.contract.localSymbol or said.contract.symbol, float(said.position), round(float(said.avgCost), 6)) for said in rows]
+
+
+@pytest.mark.asyncio
+async def test_the_pairs_that_ibkr_leaves_out_are_told(told):
+    told.listed = [(EURUSD, 40.0), (SHARE, 3.0)]
+    told.rows = [row(AUDUSD, 'BUY', 30_000.0, avgFillPrice=0.6490), row(AUDUSD, 'BUY', 10_000.0, avgFillPrice=0.6510), row(AUDUSD, 'SELL', 5_000.0, avgFillPrice=0.7),
+                 row(EURUSD, 'BUY', 40.0, avgFillPrice=1.1), row(AUDUSD, 'BUY', 9.0, account='DU_ANOTHER')]
+    assert _named(await told.pairs_held()) == [(ACCOUNT, 'EUR', 40.0, 1.0), (ACCOUNT, 'AUD', 35_000.0, 0.6495)]
+    assert _named(await told.pairs_held()) and told.asked == [AUDUSD.conId]                      # IBKR is asked once what it is
+    assert [said.contract.symbol for said in told.get_positions()] == ['EUR', 'PNLTEST']             # and the list that orders are judged by is as it was
+
+
+@pytest.mark.asyncio
+async def test_what_is_no_pair_or_not_held_is_not_told(told):
+    """A share of three letters that the record knows a part of; a future; a pair that was closed; an order without a fill."""
+    told.listed = [(EURUSD, -300.0)]
+    told.rows = [row(told.answers[7], 'BUY', 5.0), row(GOLD, 'SELL', 3.0), row(EURUSD, 'BUY', 300.0), row(EURUSD, 'SELL', 300.0), row(AUDUSD, 'BUY', 0.0, 'Submitted')]
+    told.answers[GOLD.conId] = None                                                                   # expired: IBKR no longer knows it
+    assert await told.pairs_held() == [] and await told.pairs_held() == [] and sorted(told.asked) == [7, GOLD.conId]
+
+
+@pytest.mark.asyncio
+async def test_a_pair_that_cannot_be_named_is_an_error_and_is_asked_again(told, caplog):
+    told.rows = [row(AUDUSD, 'SELL', 20_000.0)]
+    told.answers[AUDUSD.conId] = ConnectionError('Not connected')
+    assert await told.pairs_held() == [] and '-20000.0 of AUD (conId 14433401)' in caplog.text and 'Not connected' in caplog.text
+    told.answers[AUDUSD.conId] = AUDUSD
+    assert _named(await told.pairs_held()) == [(ACCOUNT, 'AUD', -20_000.0, 0.0)]                  # a cost that is not known is 0, as IBKR's is
+
+
+@pytest.mark.asyncio
+async def test_the_records_of_the_positions_have_them(told):
+    told.listed = [(EURUSD, 40.0), (SHARE, 3.0)]
+    told.rows = [row(AUDUSD, 'BUY', 40_000.0, avgFillPrice=0.6495), row(EURUSD, 'BUY', 40.0)]
+    api = TraderServiceApi(told)
+    said, pairs = json.loads(await api.get_position_records()), await api.get_pairs_held()
+    assert sorted((each['symbol'], each['position'], each['avgCost']) for each in said) == [('AUD', 40_000.0, 0.6495), ('EUR', 40.0, 1.0), ('PNLTEST', 3.0, 1.0)]
+    assert sorted(each['#'] for each in said) == [1, 2, 3] and [float(each.position) for each in pairs] == [40.0, 40_000.0] and len(api.get_positions()) == 2
+
+
+def at(price, order):
+    return order._replace(price=price)
+
+
+@pytest.mark.parametrize('orders, cost', [
+    ((), None), (in_time(at(0.65, bought(700))), 0.65), (in_time(at(0.6, bought(100)), at(0.7, bought(300))), 0.675), (in_time(at(0.6, bought(100)), at(0.9, sold(40))), 0.6),
+    (in_time(at(0.6, bought(100)), at(0.9, sold(100))), None), (in_time(at(0.6, bought(100)), at(0.9, sold(150))), 0.9), (in_time(at(0.6, sold(100)), at(0.8, sold(100))), 0.7),
+    (in_time(at(0.6, bought(100)), at(0.9, sold(100)), at(0.8, bought(5))), 0.8), (in_time(at(0.6, bought(100)), bought(5)), None), (in_time(bought(5), at(0.6, bought(100))), None),
+    (in_time(at(0.6, bought(5, False))), None), (in_time(at(float('nan'), bought(5))), None), (in_time(at(0.6, bought(-5))), None), (in_time(at(0.6, bought(5)), bought(0)), 0.6)])
+def test_what_a_holding_has_cost(orders, cost):
+    assert pair_holding.average_cost(orders) == (cost if cost is None else pytest.approx(cost)) == pair_holding.average_cost(orders[::-1])
+
+
+@given(orders=st.lists(st.tuples(st.booleans(), SIZES, st.floats(0.5, 200)), max_size=8))
+def test_a_cost_lies_between_the_prices_and_is_there_when_something_is_held(orders):
+    own = in_time(*(OwnOrder(buys, size, True, 0.0, price) for buys, size, price in orders))
+    cost, traded = pair_holding.average_cost(own), [order.price for order in own if order.filled]
+    assert (cost is None) is (net_of(own) == 0.0) or abs(net_of(own)) < 1e-3
+    assert cost is None or min(traded) * (1 - 1e-9) <= cost <= max(traded) * (1 + 1e-9)

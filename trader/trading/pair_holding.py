@@ -36,6 +36,7 @@ class OwnOrder(NamedTuple):
     filled: float
     certain: bool                    # what it has filled is known, and known to be all there is of it by now
     at: float = 0.0                  # when it was filled
+    price: float = 0.0               # what it was filled at, on average; 0: not known
 
 
 def signed(order: OwnOrder) -> float:
@@ -70,6 +71,27 @@ def held(told: float, orders: Tuple[OwnOrder, ...]) -> float:
     if net is None:
         return told
     return net if is_an_omission(told, orders) or net * told > 0.0 and abs(net) > abs(told) else told
+
+
+def average_cost(orders: Tuple[OwnOrder, ...]) -> Optional[float]:
+    """What a unit of the holding that is left was bought (or sold short) at, as IBKR averages a position: what adds to it moves the
+    average, what takes from it does not. None: nothing is left, or one of the prices it takes is not known. For a list that is
+    shown; no order is judged by it."""
+    size, cost, turned = 0.0, 0.0, 0.0
+    for order in sorted(orders, key=lambda each: each.at):
+        if not order.certain or not readable(order.filled) or order.filled < 0.0:
+            return None
+        turned += order.filled
+        after = size + signed(order)
+        if in_step(after, turned):
+            size, cost = 0.0, 0.0
+        elif size * after <= 0.0:                        # from flat, or through it: what is left is of this order
+            size, cost = after, order.price
+        elif abs(after) > abs(size):
+            size, cost = after, (cost * abs(size) + order.price * order.filled) / abs(after) if cost > 0.0 and order.price > 0.0 else 0.0
+        else:
+            size = after
+    return cost if size != 0.0 and readable(cost) and cost > 0.0 else None
 
 
 def _bounded(orders: Tuple[OwnOrder, ...]) -> bool:

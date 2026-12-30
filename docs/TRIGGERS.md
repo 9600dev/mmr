@@ -281,8 +281,8 @@ short of gold and of AUDUSD, each within a limit of its own, and it was one bet 
 - What cannot be read (the worth of the account, a rate, a price, the size of a contract) opens
   nothing. **What closes is not asked**, whatever cannot be read, and does not wait for another desk.
 - IBKR has no position of a currency pair: that an order in one closes something is known from
-  the desk's own trades, and to the trader from its own fills. It is closed by the other side of the
-  same size, which takes the place of its stop and its target. `portfolio-risk` shows what is held and owed in each currency.
+  the desk's own trades, and to the trader from its own fills. `positions` lists it, and `close AUDUSD`
+  closes it and takes the place of its stop and its target. `portfolio-risk` shows what is held and owed in each currency.
 
 ```bash
 mmr triggers results                 # what every desk traded, what it expected and what came; --as NAME for one

@@ -1244,7 +1244,9 @@ class RecordingSdk(_Recorder):
 # classification of its endpoints (tests/test_sdk_direct_order_unknown.py).
 # (`get_trades`: the one read `close-all-positions` makes of the working orders,
 # after its closes, when its cancel-all RAISED - the owner's decision 5b.)
-TRADER_READS = frozenset({'get_portfolio_summary', 'get_status', 'list_strategy_holdings', 'get_trades'})
+# (`get_pairs_held`: which currency pairs it leaves held, asked after its last close.)
+TRADER_READS = frozenset({'get_portfolio_summary', 'get_status', 'list_strategy_holdings', 'get_trades',
+                          'get_pairs_held'})
 
 
 class RecordingRpc(_Recorder):

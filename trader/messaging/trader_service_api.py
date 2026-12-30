@@ -68,12 +68,18 @@ class TraderServiceApi(RPCHandler):
         return self.trader.get_positions()
 
     @rpcmethod
+    async def get_pairs_held(self) -> list[Position]:
+        """The currency pairs that are held, those that ``get_positions`` leaves out too (``Trader.pairs_held``). A read."""
+        return await self.trader.pairs_held()
+
+    @rpcmethod
     async def get_position_records(self) -> str:
         """Same precision and sorting as CLI positions, without importing
         the data stack in every short-lived consumer. Read IB on its loop,
         format the detached list in a worker.
         """
-        positions = list(self.trader.get_positions())
+        pairs = await self.trader.pairs_held()
+        positions = [row for row in self.trader.get_positions() if row.contract.secType != 'CASH'] + pairs
 
         def render():
             from trader.data.position_records import position_frame

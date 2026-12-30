@@ -110,6 +110,9 @@ LISTINGS = (AMD, SHOP, BHP_ASX, BHP_ADR, AMD_CALL, TOYOTA)
 # ``Desk(holdings=[...], listings=LISTINGS + (AMD_CFD,))``.
 AMD_CFD = Listing(800002, 'AMD', 'SMART', '', 'USD', sec_type='CFD')
 
+# A currency pair, as IBKR's position rows name it. In no universe: what it is is asked of IBKR.
+AUDUSD = Listing(14433401, 'AUD', 'IDEALPRO', '', 'USD', sec_type='CASH', local_symbol='AUD.USD')
+
 # Base currency per unit of local currency (base -> 1.0). None of them is 1
 # except the base itself, so a conversion that is skipped, inverted or applied
 # twice changes every number below.
@@ -216,6 +219,8 @@ class Desk:
     net_liquidation: float = 100_000.0
     trades: dict = field(default_factory=dict)
     strategy_holdings: list = field(default_factory=list)
+    # Currency pairs that are held as the own fills say and that IBKR's list of positions leaves out.
+    unlisted_pairs: list = field(default_factory=list)
     require_proposal_approval: bool = False
     next_order_id: int = 9001
 
@@ -249,6 +254,10 @@ class Desk:
         # Every holding, whether or not IB has sent a portfolio item for it yet.
         return [Position(holding.account, holding.listing.held_contract(), holding.position, holding.cost)
                 for holding in self.holdings]
+
+    def get_pairs_held(self):
+        return [Position(pair.account, pair.listing.held_contract(), pair.position, pair.cost)
+                for pair in [*self.holdings, *self.unlisted_pairs] if pair.listing.sec_type == 'CASH']
 
     def get_fx_rates(self):
         return dict(self.fx_rates)

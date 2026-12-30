@@ -211,6 +211,8 @@ STARTED = {
 # configuration") `close` and the typed liquidation send `reduce_only=True` with
 # their order. Action, quantity, contract and every other argument are as written
 # on 5f00f521; `sell` / `buy` and the option order do not carry the keyword.
+# And one read, behind every order of the typed liquidation: which currency pairs
+# are still held, since it closes none.
 AT_THE_ORDER_ENTRY = {
     'a plain close': [STATUS, _order('SELL', 100.0, F, market=True, **_TYPED)],
     'a partial close at a limit': [STATUS, _order('SELL', 2.5, GOOGL, market=False, limit=171.25, **_TYPED)],
@@ -228,7 +230,8 @@ AT_THE_ORDER_ENTRY = {
         _asked('list_strategy_holdings', 208813719),
         _order('SELL', 7.5, GOOGL, market=True, skip_risk_gate=True, reduce_only=True),        # D34
         _asked('list_strategy_holdings', 4036812),
-        _order('BUY', 34.0, BHP, market=True, skip_risk_gate=True, reduce_only=True)],         # D34
+        _order('BUY', 34.0, BHP, market=True, skip_risk_gate=True, reduce_only=True),          # D34
+        _asked('get_pairs_held')],                                                             # what it leaves held, after the last close (2026-12-29)
     'the liquidation helper': [PORTFOLIO],
     'a cancel': [STATUS, _asked('cancel_order', 12345)],
     'a cancel of everything': [STATUS, _asked('cancel_all')],

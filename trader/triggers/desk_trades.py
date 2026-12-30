@@ -558,7 +558,7 @@ class Budget:
         if size and any(size <= abs(row['position']) + _EPS for row in rows):
             return Judged(words)
         return Judged(words, f'a called LLM opens with `propose` and `approve`, with a stop: `{" ".join(filter(None, said))}` is for what is held, and up to its size. '
-                             '`close SYMBOL --yes` or `close --conid N --yes` closes; of a currency pair, propose the other side of the same size')
+                             '`close SYMBOL --yes` or `close --conid N --yes` closes, and `close AUDUSD --yes` a currency pair')
 
     def after(self, said: Tuple[str, Optional[str]], answer: str) -> None:
         """The order numbers of what closed something, or will: at what it was filled is asked later (``settle``). A stop that was moved is

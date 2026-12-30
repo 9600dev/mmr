@@ -215,7 +215,8 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'release_client_id': _row(HOUSEKEEPING, 'release_client_id'),
     # -- reads
     'get_positions': _row(READ, 'get_positions'),
-    'get_position_records': _row(READ, 'get_positions'),
+    'get_position_records': _row(READ, 'get_positions', 'pairs_held'),
+    'get_pairs_held': _row(READ, 'pairs_held'),
     'get_pending_proposal_count': _row(READ, 'duckdb_path'),
     'get_pending_proposal_value': _row(READ, 'duckdb_path'),
     'get_working_trades': _row(READ, 'book.working_orders', 'ib_account', 'ended_elsewhere'),
@@ -331,7 +332,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 69, 'TriggerServiceApi': 11}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 70, 'TriggerServiceApi': 11}
 
 
 def test_exactly_two_endpoints_may_open_exposure():

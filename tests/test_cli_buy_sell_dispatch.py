@@ -1844,8 +1844,9 @@ class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
     each the harm is asserted as well: nothing is sent that could add to a
     position or act on one that was not named.
 
-        close <a derivative>   refused, loudly: ``MMR.close_position`` looks
-                               up a conId it has not cached as a STOCK
+        close <a derivative>   closed, since 2026-12-29 (until then refused:
+                               ``MMR.close_position`` looked up a conId it
+                               had not cached as a STOCK)
         close BHP              one BHP listing in the summary, the other only
                                in the positions read: the listed one is closed
                                and nothing is said of the other
@@ -1858,21 +1859,21 @@ class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
                                command line's, not the SDK's
     """
 
-    def test_a_derivative_is_refused_and_says_so(self, capsys):
+    def test_a_derivative_is_closed_as_a_stock_is(self, capsys):
         """The option is held (2 contracts) and only the positions read lists
-        it. The row is found; the contract is not: the SDK has cached nothing
-        for conId 700001 and resolves it as security type STK, which it is
-        not. Nothing is sent and the reply is a failure. (A stock on the same
-        route is closed: the class above.)"""
+        it, as it is in the seconds after its fill. Until 2026-12-29 the SDK,
+        which has cached nothing for conId 700001, resolved it as security type
+        STK, which it is not, and the close was refused: "Could not resolve
+        conId 700001". The number is exact: whatever has it is what is held."""
         desk = Desk(holdings=[Holding(AMD, 11, 150.0, daily_pnl=5.0), Holding(AMD_CALL, 2, 5.0, in_summary=False)])
         for argv in (['close', '--conid', '700001', '--yes'], ['close', AMD_CALL.local_symbol, '--yes']):
             mmr, rpc = sdk_over(desk)
 
             run_cli(mmr, argv)
 
-            assert rpc.changes() == []
-            reply = json.loads(capsys.readouterr().out)
-            assert reply['success'] is False and 'Could not resolve conId 700001' in reply['message']
+            order = _order(rpc)
+            assert (order['action'], order['quantity'], order.con_id, order['contract'].secType) == ('SELL', 2.0, AMD_CALL.con_id, 'OPT')
+            assert json.loads(capsys.readouterr().out)['success'] is True
 
     def test_control_the_same_derivative_is_closed_once_the_summary_lists_it(self):
         desk = Desk(holdings=[Holding(AMD, 11, 150.0, daily_pnl=5.0), Holding(AMD_CALL, 2, 5.0)])
@@ -2210,6 +2211,9 @@ class TestTheCloseHandlerItself:
             return pd.DataFrame(self.rows)
 
         positions = portfolio
+
+        def pairs_held(self):
+            return pd.DataFrame()
 
         def close_position(self, symbol, **kwargs):
             self.closes.append((symbol, kwargs))

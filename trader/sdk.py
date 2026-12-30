@@ -327,6 +327,15 @@ _CURRENCIES = frozenset('AUD CAD CHF CNH CZK DKK EUR GBP HKD HUF ILS JPY KRW MXN
 _METALS = frozenset(('XAU', 'XAG', 'XPT', 'XPD'))
 
 
+def rows_named(frame: pd.DataFrame, symbol: Any) -> pd.DataFrame:
+    """The positions called ``symbol``. IB calls a currency pair ``AUD.USD``, and AUDUSD and AUD/USD are the same."""
+    exact = frame[frame['symbol'] == symbol]
+    if not exact.empty or 'secType' not in frame.columns:
+        return exact
+    plain = str(symbol or '').upper().replace('/', '').replace('.', '')
+    return frame[(frame['secType'] == 'CASH') & (frame['symbol'].astype(str).str.replace('.', '', regex=False) == plain)]
+
+
 def pair_in_words(symbol: Any) -> str:
     """What to add to a pair that was named without its type (`glance EURUSD` is about a share of that name); '' for anything else."""
     text = str(symbol or '').upper().replace('/', '')
@@ -1608,6 +1617,32 @@ class MMR:
         df = self.position_frame(pos_list)
         if not df.empty:
             self._position_map = {i + 1: row['symbol'] for i, row in df.iterrows()}
+        return df
+
+    def pairs_held(self) -> pd.DataFrame:
+        """The currency pairs that are held, as rows of ``positions()``: also those that IBKR's list leaves out and the trader knows by
+        its own fills. A trader_service of before 2026-12-30 says none. Raises what the read raises."""
+        try:
+            return self.position_frame(consume(self._rpc.rpc(return_type=list[Position]).get_pairs_held()) or [])
+        except AttributeError as ex:
+            if 'get_pairs_held' not in str(ex):
+                raise
+            return self.position_frame([])
+
+    def positions_with_pairs(self) -> pd.DataFrame:
+        """``positions()`` with every pair of ``pairs_held()``, for a person. Where the pairs cannot be read a WARNING says so."""
+        df = self.positions()
+        try:
+            pairs = self.pairs_held()
+        except Exception as ex:
+            logging.warning('a currency pair that is held may be missing from this list: the trader could not say which are (%s: %s)',
+                            type(ex).__name__, ex)
+            return df
+        if pairs.empty:
+            return df
+        rest = df if df.empty else df[~df['conId'].isin(pairs['conId'])]
+        df = pairs if rest.empty else pd.concat([rest, pairs]).sort_values(by='currency', kind='stable').reset_index(drop=True)
+        self._position_map = dict(enumerate(df['symbol'], 1))
         return df
 
     position_frame = staticmethod(position_frame)
@@ -4803,7 +4838,7 @@ class MMR:
             if 'conId' not in frame:
                 return frame.iloc[:0]
             return frame[pd.to_numeric(frame['conId'], errors='coerce') == int(con_id)]
-        return frame[frame['symbol'] == symbol]
+        return rows_named(frame, symbol)
 
     def close_position(self, symbol: str, quantity: Optional[float] = None,
                        con_id: Optional[int] = None,
@@ -4878,6 +4913,8 @@ class MMR:
                 original = getattr(self, '_position_map', {})
                 try:
                     match = self._close_rows(self.positions(), symbol, con_id)
+                    if match.empty:
+                        match = self._close_rows(self.pairs_held(), symbol, con_id)
                 except Exception as ex:
                     return SuccessFail.never_sent(
                         error=f"close {symbol}: the positions report could not be read ({ex}). Nothing was sent.")
@@ -4967,7 +5004,8 @@ class MMR:
             contract = getattr(self, '_contract_by_conid', {}).get(int(con_id))
             if contract is None:
                 try:
-                    contract = self._resolve_contract(int(con_id))
+                    # Of whatever type: the number is exact, and a pair or a future is no share.
+                    contract = self._resolve_contract(int(con_id), sec_type='')
                 except ValueError:
                     return SuccessFail.never_sent(
                         error=f"Could not resolve conId {con_id} for {symbol}")
