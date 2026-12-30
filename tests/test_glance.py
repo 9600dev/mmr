@@ -233,6 +233,17 @@ def test_a_minute_is_held_against_that_time_of_the_day_and_not_against_the_night
         assert (rows['10m']['volume_x_usual'], rows['30m']['volume_x_usual'], rows['2h']['volume_x_usual']) == (times, times, times)
 
 
+def test_the_closing_auction_is_held_against_the_closing_auction():
+    """NVDA eight minutes after the close of 2026-12-30: the last minute was "0.03 times the usual", and the ten with the auction in them "2.97 times"."""
+    def with_an_auction(at):
+        return 400_000 if at == 960 else _curve(at)
+    usual = glance.usual_at(_shares(dt.date(2026, 12, 22), with_an_auction), HOURS)
+    today = _shares(dt.date(2026, 12, 23), with_an_auction, dt.time(16, 8))
+    assert [usual(row[0]) for row in (today[-10], today[-8], today[-1])] == [1_000.0, 400_000.0, 10.0]
+    rows = _rows(_told([*_shares(dt.date(2026, 12, 22), with_an_auction), *today], _days(), now=today[-1][0] + 60))
+    assert (rows['1m']['volume_x_usual'], rows['10m']['volume_x_usual']) == (1.0, 1.0)
+
+
 def test_a_clock_that_was_changed_in_between_is_the_clock_there():
     """New York on Monday 2 November 2026: noon is an hour later in UTC than on the Friday before."""
     today = _shares(dt.date(2026, 11, 2), _curve, dt.time(9, 40))

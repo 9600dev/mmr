@@ -102,9 +102,15 @@ def usual_at(minutes: Sequence[Sequence[Any]], hours: Optional[Hours]) -> Callab
     def usual(epoch: float) -> Optional[float]:
         at = clock(epoch)
         for days in range(1, 6):                             # over a weekend and a holiday
-            of_it = [traded[each] for each in range(at - 1440 * days - 15, at - 1440 * days + 16) if each in traded and is_regular(each) == is_regular(at)]
+            then = at - 1440 * days
+            of_it = [traded[each] for each in range(then - 15, then + 16) if each in traded and is_regular(each) == is_regular(at)]
             if len(of_it) >= 5:
-                return sum(of_it) / len(of_it)
+                # An auction is one minute, larger than all around it: it is held against that minute, and is no part of what the others are held against.
+                an_auction = 8 * sorted(of_it)[len(of_it) // 2]
+                if 0 < an_auction < traded.get(then, 0):
+                    return traded[then]
+                around = [each for each in of_it if each <= an_auction] if an_auction else of_it
+                return sum(around) / len(around)
         return None
     return usual
 
