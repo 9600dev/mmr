@@ -303,7 +303,7 @@ class TestTheSecondReadIsTheRawOne:
         assert mmr._position_map == {1: 'AMD', 2: 'SHOP', 3: 'BHP'}
         assert {row['#']: row['symbol'] for row in payload['data']} == mmr._position_map
         assert [call.method for call in rpc.calls if call.method != 'get_status'] == [
-            'get_portfolio_summary', 'get_positions']
+            'get_portfolio_summary', 'get_positions', 'get_pairs_held']            # the last for the note of a currency pair
 
     def test_asking_the_sdk_leaves_the_row_numbers_alone(self):
         with no_role_and_no_key():

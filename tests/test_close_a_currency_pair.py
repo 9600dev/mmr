@@ -191,3 +191,18 @@ def test_the_protection_of_a_share_asks_for_no_pair(capsys, quoted):
     run_cli(mmr, ['protect', 'AMD', '--stop', '190'])
     run_cli(mmr, ['protect', 'NOSUCH', '--stop', '190'])
     assert rpc.sent('get_pairs_held') == [] and quoted == [] and len(rpc.sent('place_standalone_order')) == 1
+
+
+@pytest.mark.parametrize('shares', [True, False], ids=['beside shares', 'alone'])
+def test_the_portfolio_says_that_a_pair_is_held_as_well(capsys, shares):
+    desk = _desk(-20_000.0)
+    if not shares:
+        desk.holdings.clear()
+    run_cli(sdk_over(desk)[0], ['portfolio'])
+    said = _reply(capsys)
+    assert len(said['data']) == (2 if shares else 0) and [note for note in said['notes'] if note.startswith('AUD.USD: 20000 units are held short')]
+    run_cli(sdk_over(desk)[0], ['portfolio'], json_mode=False)
+    printed = capsys.readouterr()
+    assert 'AUD.USD: 20000 units are held short as well' in ' '.join((printed.out + printed.err).split())
+    run_cli(sdk_over(_desk(pair=0))[0], ['portfolio'])
+    assert not [note for note in _reply(capsys).get('notes', []) if 'AUD' in note]

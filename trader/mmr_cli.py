@@ -430,6 +430,8 @@ def print_df(df, title=None, notes=None):
 
     if df is None or df.empty:
         console.print("[dim]No data[/dim]")
+        for note in notes or []:
+            _print_words(note, 'yellow')
         return
 
     # Columns that benefit from wrapping (long text)
@@ -645,6 +647,21 @@ def _return_notes(df) -> list:
             f'future). IB reports its cost per contract and its price per unit, and the two give no return.']
 
 
+def _pairs_by_name(mmr, command: str) -> Dict[str, float]:
+    """The currency pairs that are held, signed. Never raises: what cannot be read is a WARNING and none."""
+    try:
+        return {str(row['symbol']): float(row['position']) for _, row in mmr.pairs_held().iterrows()} if hasattr(mmr, 'pairs_held') else {}
+    except Exception as ex:
+        logging.warning('%s: which currency pairs are held could not be read (%s: %s)', command, type(ex).__name__, ex)
+        return {}
+
+
+def _pair_notes(mmr) -> list:
+    """The line of `portfolio` for a currency pair: IBKR has no row of one there, with a price or without."""
+    return [f'{name}: {_size_in_full(abs(size))} units are held {"long" if size > 0 else "short"} as well. A currency pair is in no portfolio: '
+            f'`mmr positions` lists it, `mmr close {name}` closes it' for name, size in _pairs_by_name(mmr, 'portfolio').items()]
+
+
 def _mark_unconfirmed_rows(mmr, df) -> list:
     """`mmr portfolio`: mark the rows the positions read does not report (BUG-295).
 
@@ -734,7 +751,7 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None, notes=No
     from trader.data.currency_totals import UNKNOWN, BookRow, book_totals, currency_code
 
     if df is None or df.empty:
-        return Text('No positions', style='dim')
+        return Group(Text('No positions', style='dim'), *[Text(str(note), style='yellow') for note in notes or ()])
 
     def _fmt(v, decimals=2):
         if isinstance(v, float) and (math.isnan(v) or v != v):
@@ -3703,6 +3720,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 # Which of these rows the broker does not confirm: a report
                 # beside the rows, never a filter (every row stays listed).
                 notes = _mark_unconfirmed_rows(mmr, df) + _return_notes(df)
+            notes += _pair_notes(mmr)
             if getattr(args, 'table', False):
                 print_df(df if _json_mode else _portfolio_table_frame(df), title='Portfolio', notes=notes)
             else:
@@ -6875,15 +6893,12 @@ def _status_despite_closed_output(message, success=True) -> None:
 def _pairs_still_held(mmr) -> dict:
     """What `close-all-positions` says of the currency pairs that are held: it closes none (a currency may have been bought to pay for
     something), and it has cancelled their stops with the other orders. A line for each, and a key of the document. Never raises."""
-    try:
-        held = {str(row['symbol']): float(row['position']) for _, row in mmr.pairs_held().iterrows()} if hasattr(mmr, 'pairs_held') else {}
-        for name, size in held.items():
+    held = _pairs_by_name(mmr, 'close-all-positions')
+    for name, size in held.items():
+        with contextlib.suppress(Exception):
             _print_words(f'{name}: {_size_in_full(size)} units are still held. This command closes no currency pair, and its stop went with '
                          f'the other orders: `mmr close {name}` closes it', 'yellow')
-        return {'pairs_still_held': held} if held else {}
-    except Exception as ex:
-        logging.warning('close-all-positions: which currency pairs are still held could not be read (%s: %s)', type(ex).__name__, ex)
-        return {}
+    return {'pairs_still_held': held} if held else {}
 
 
 @_closed_output_ends_nothing_after_consent
