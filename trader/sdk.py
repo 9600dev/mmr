@@ -47,6 +47,7 @@ import threading
 import time
 import uuid
 import zmq
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -8068,12 +8069,13 @@ class MMR:
         """
         if source == 'twelvedata':
             payload = self._twelvedata_client.get_market_movers(
-                market=market, direction=direction,
+                market=market, direction=direction, outputsize=50,
             ).as_json()
             # TD returns a list of {symbol, name, exchange, last, high, low,
             # volume, change, percent_change, ...}. Re-map to our schema so
             # downstream callers don't have to branch.
             entries = payload if isinstance(payload, list) else payload.get('values', [])
+            entries, note = self._overnight_movers_as_they_are_now(entries, direction)
             rows = []
             for e in entries:
                 rows.append({
@@ -8091,6 +8093,8 @@ class MMR:
                     'change_pct',
                     ascending=(direction == 'losers'),
                 ).reset_index(drop=True)
+            if note:
+                df.attrs['note'] = note
             return df
 
         from trader.tools.idea_scanner import traded_before_the_open
@@ -8112,6 +8116,56 @@ class MMR:
                 row['change_pct'] = snap.todays_change_percent
             rows.append(row)
         return pd.DataFrame(rows)
+
+    def _overnight_movers_as_they_are_now(self, entries: list[dict], direction: str) -> tuple[list[dict], str]:
+        """TwelveData's movers with the names it lists by their last trade of
+        the night put at what they are now, and a line on the ones left out.
+
+        Its list keeps a name at its last trade on the overnight venue for the
+        whole day after (2026-12-30, 12:10 in New York: 28 of the 50 gainers;
+        SEED at +96% by a trade of 02:37 had fallen by 14%). The quote of a name
+        is the market's own, so a trade there that is later than the night's one
+        replaces it, and a name that no longer moves that way is taken out. In
+        the night the quote is the older one and the row stands.
+        """
+        def of_the_night(e: dict) -> bool:
+            return e.get('mic_code') == 'OCEA' or str(e.get('exchange')).upper() == 'BLUE OCEAN'
+
+        if not any(map(of_the_night, entries)):
+            return entries, ''
+        latest: dict = {}                       # a name can be there twice, once for each venue
+        for e in entries:
+            if str(e.get('datetime')) > str(latest.get(e.get('symbol'), {}).get('datetime', '')):
+                latest[e.get('symbol')] = e
+        entries = list(latest.values())
+        night = [e for e in entries if of_the_night(e)]
+        if not night:
+            return entries, ''
+        why = 'the vendor has no quote of them'
+        try:
+            answer = self._twelvedata_client.quote(symbol=','.join(str(e.get('symbol')) for e in night)).as_json()
+        except Exception as ex:
+            answer, why = {}, f'their quotes could not be read ({type(ex).__name__})'
+        quotes = {answer['symbol']: answer} if isinstance(answer, dict) and 'symbol' in answer else answer
+
+        def as_it_is_now(e: dict) -> Optional[dict]:
+            quote = quotes.get(e.get('symbol')) if isinstance(quotes, dict) else None
+            try:
+                traded = dt.datetime.fromtimestamp(float(quote['last_quote_at']), ZoneInfo('America/New_York'))
+                if traded.replace(tzinfo=None) <= dt.datetime.fromisoformat(e['datetime']):
+                    return e
+                return {**e, 'exchange': quote['exchange'], 'last': float(quote['close']), 'volume': int(float(quote['volume'])),
+                        'change': float(quote['change']), 'percent_change': float(quote['percent_change'])}
+            except (KeyError, TypeError, ValueError):
+                return None
+
+        now = {e.get('symbol'): as_it_is_now(e) for e in night}
+        unknown = [str(symbol) for symbol, e in now.items() if e is None]
+        kept = [e for e in (now.get(e.get('symbol'), e) for e in entries)
+                if e is not None and (float(e.get('percent_change') or 0) < 0 if direction == 'losers'
+                                      else float(e.get('percent_change') or 0) > 0)]
+        return kept, (f'Left out: {", ".join(unknown)}. The vendor lists them by a trade of the night, and {why}.'
+                      if unknown else '')
 
     def movers_detail(
         self,

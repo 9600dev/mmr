@@ -19544,10 +19544,11 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
 
     if not args.detail:
         df = mmr.movers(market=market, direction=direction, source=source)
+        note = df.attrs.get('note')
         if args.num and len(df) > args.num:
             df = df.head(args.num)
         title_suffix = ' — TwelveData' if source == 'twelvedata' else ''
-        print_df(df, title=f'{market.title()} Movers ({direction}){title_suffix}')
+        print_df(df, title=f'{market.title()} Movers ({direction}){title_suffix}', notes=[note] if note else None)
         return
 
     # Detail card view — TD path skips news (TD has no news endpoint) but
