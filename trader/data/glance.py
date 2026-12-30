@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 MINUTES, DAYS = ('1 min', '2 D'), ('1 day', '1 Y')           # what is asked of IB: how long a bar is, and how far back
 Hours = Tuple[str, str, str]                                 # as IB states them: when the sessions of the daily bars are, the time zone, and the regular hours
@@ -18,7 +18,7 @@ SHORT = (('1m', 1), ('10m', 10), ('30m', 30), ('2h', 120))   # in minutes of the
 LONG = (('1w', 5), ('1mo', 21), ('3mo', 63), ('6mo', 126))   # in sessions
 SESSION, SINCE, YEAR = 'session', 'after it', '1y'
 COLUMNS = ('window', 'change_pct', 'low', 'high', 'at_pct_of_range', 'volume', 'volume_x_usual', 'moves_pct_a_day')
-MEANING = ('change_pct: from the price before the window. at_pct_of_range: 0 is the low of the window and 100 its high. volume_x_usual: per minute against the average minute of two days (quiet hours included), of a session against '
+MEANING = ('change_pct: from the price before the window. at_pct_of_range: 0 is the low of the window and 100 its high. volume_x_usual: of minutes against the same time of the last day before that traded then (one day, and it can have been a loud or a quiet one), of a session against '
            'the average of the last 20 (of one that is running: against the same part of it by the clock, and a market trades more when it opens and closes), of longer windows per session against the year; those leave a session out that is not over, in the volume too. A minute that is not over is in no volume of 1m to 2h; that of the session and of the time after it can have it. moves_pct_a_day: how much it moves in a day at the pace of that window. '
            'session: the day that is named in `session`, from the close before it. after it: from its close to now, in the hours after it.')
 STALE_S = 240                                                # minutes that end longer ago say nothing about a quote
@@ -83,6 +83,39 @@ def _stated(hours: Optional[Hours], which: int) -> List[Tuple[dt.datetime, dt.da
         return []
 
 
+def usual_at(minutes: Sequence[Sequence[Any]], hours: Optional[Hours]) -> Callable[[float], Optional[float]]:
+    """What is traded in a minute at that time of the day: the average of the ones within a quarter of an hour of it by the clock there, on the
+    last day before that has them, and of those that are in the regular hours only where it is. The average minute of two days has the night and
+    the early morning in it: at noon every US share traded "four times the usual" (F, 2026-12-30, on a day like the one before), and a desk sold
+    META short for that."""
+    zone = next((begins.tzinfo for begins, _ends in _stated(hours, 2)), None)
+    regular = {(begins.hour * 60 + begins.minute, ends.hour * 60 + ends.minute) for begins, ends in _stated(hours, 2)}
+
+    def clock(epoch: float) -> int:                          # minutes as the clock there has them: a day is 1440 of them also when it is changed
+        there = dt.datetime.fromtimestamp(epoch, zone or dt.timezone.utc)
+        return int((epoch + (there.utcoffset() or dt.timedelta()).total_seconds()) // 60)
+
+    def is_regular(at: int) -> bool:
+        return any(begins <= at % 1440 < ends if begins < ends else not ends <= at % 1440 < begins for begins, ends in regular)
+    traded = {clock(row[0]): row[5] or 0 for row in minutes}
+
+    def usual(epoch: float) -> Optional[float]:
+        at = clock(epoch)
+        for days in range(1, 6):                             # over a weekend and a holiday
+            of_it = [traded[each] for each in range(at - 1440 * days - 15, at - 1440 * days + 16) if each in traded and is_regular(each) == is_regular(at)]
+            if len(of_it) >= 5:
+                return sum(of_it) / len(of_it)
+        return None
+    return usual
+
+
+def _times(rows: Sequence[Sequence[Any]], usual: Callable[[float], Optional[float]]) -> Optional[float]:
+    """How many times the usual volume of these minutes was traded in them. None where it is not known of a fifth of them, or was nothing."""
+    known = [(row[5] or 0, at) for row, at in ((row, usual(row[0])) for row in rows) if at is not None]
+    expected = sum(at for _volume_of_it, at in known)
+    return sum(volume for volume, _at_that_time in known) / expected if expected and len(known) >= .8 * len(rows) else None
+
+
 def session_of(day: float, hours: Optional[Hours], now: float) -> Tuple[Optional[bool], Optional[float], Optional[float]]:
     """Whether the session of a daily bar is over, when it began, and when it ended or ends, by the hours that IB states. None for what they do not say."""
     stated, date = _stated(hours, 0), dt.datetime.fromtimestamp(day, dt.timezone.utc).date()
@@ -137,7 +170,7 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
         # The minute that is not over belongs to the prices and to no volume: a second of it is no quiet minute.
         whole, begun = (minutes[:-1], minutes[-1:]) if ends > now else (minutes, [])
         ends = begun[0][0] if begun else ends                # and it follows the ones before it, or a night
-        usual, day = sum(row[5] or 0 for row in whole) / len(whole) if whole else 0.0, minutes_a_day(whole, hours)
+        usual, day = usual_at(whole, hours), minutes_a_day(whole, hours)
         for name, length in SHORT:
             first = next((number for number, row in enumerate(whole) if row[0] >= ends - 60 * length), len(whole))
             if first == 0:                                   # there is no price from before it
@@ -145,7 +178,7 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
             inside = whole[first:]
             spread = _spread([each for before, after in zip(whole[first - 1:], inside) if after[0] - before[0] <= 120 for each in _log(before[4], after[4])])         # not over a night
             volume = sum(row[5] or 0 for row in inside)
-            rows.append(_row(name, whole[first - 1][4], price, [row[3] for row in [*inside, *begun]], [row[2] for row in [*inside, *begun]], volume, volume / len(inside) / usual if usual and inside else None, spread * math.sqrt(day) if spread is not None and day else None))
+            rows.append(_row(name, whole[first - 1][4], price, [row[3] for row in [*inside, *begun]], [row[2] for row in [*inside, *begun]], volume, _times(inside, usual), spread * math.sqrt(day) if spread is not None and day else None))
             if len(inside) < 0.8 * length:
                 notes.append(f'{name}: it was open, or traded, for {len(inside)} minutes of that')
     said: Dict[str, Any] = {'price': _price(price), 'price_is_of': of, 'asked_at': _at(now), 'bid': _price(bid), 'ask': _price(ask), 'spread_pct': _short((ask - bid) / middle * 100, 3) if bid and ask and middle and ask >= bid else None}
@@ -173,7 +206,7 @@ def told(minutes: Sequence[Sequence[Any]], days: Sequence[Sequence[Any]], quote:
         elif later:
             done_later = [row for row in later if row[0] + 60 <= now]
             volume = sum(row[5] or 0 for row in done_later)
-            rows.append(_row(SINCE, newest[4], price, [row[3] for row in later], [row[2] for row in later], volume, volume / len(done_later) / usual if done_later and usual else None, None))
+            rows.append(_row(SINCE, newest[4], price, [row[3] for row in later], [row[2] for row in later], volume, _times(done_later, usual), None))
         elif over and ended is None and minutes and minutes[-1][0] >= newest[0] + 86_400:         # it was days ago: when it ended is not stated any more
             rows.append(_row(SINCE, newest[4], price, [], [], None, None, None))
         year = [row[5] for row in done if _good(row[5])]

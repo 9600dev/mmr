@@ -11,7 +11,7 @@ import pytest
 from ib_async import Contract
 
 from trader import mmr_cli as cli
-from trader.data import glance
+from trader.data import glance, trading_windows
 from trader.sdk import MMR
 from trader.triggers import cli as triggers, gate
 
@@ -48,8 +48,7 @@ def test_every_window_is_measured_from_the_price_before_it():
     rows = _rows(said)
     assert list(rows) == ['1m', '10m', '30m', '2h', 'session', '1w', '1mo', '3mo', '6mo', '1y']
     assert (rows['1m']['change_pct'], rows['10m']['change_pct'], rows['session']['change_pct'], rows['1w']['change_pct']) == (.01, .1, .2, round((100.1 / 99.5 - 1) * 100, 2))
-    usual = sum(row[5] for row in _minutes()) / 1500
-    assert (rows['10m']['volume'], rows['10m']['volume_x_usual']) == (300, round(30 / usual, 2))
+    assert (rows['10m']['volume'], rows['10m']['volume_x_usual'], rows['30m']['volume_x_usual'], rows['2h']['volume_x_usual']) == (300, 3.0, 1.67, None)     # of a day ago an hour is there
     assert (rows['session']['volume'], rows['session']['volume_x_usual'], rows['session']['low'], rows['session']['high'], rows['session']['at_pct_of_range']) == (500, 2.17, 74.0, 101.0, 97)      # half a usual day, in 23% of one
     assert said['session'] == {'day': 'Wed 2026-12-23', 'is': 'running', 'gone_pct': 23, 'close_before_it': 99.9, 'opened_pct': .05} and said['spread_pct'] == .02
     assert said['usual_day'] == {'volume': 1000, 'worth': 1001} and 'notes' not in said and (rows['1y']['low'], rows['1y']['high']) == (63.6, 101.0)
@@ -186,7 +185,7 @@ def test_a_window_is_there_if_the_bars_reach_back_to_it():
     assert [row[0] for row in _told(_minutes(1), [])['rows']] == [] and [row[0] for row in _told(_minutes(2), [])['rows']] == ['1m'] and [row[0] for row in _told(_minutes(40), [])['rows']] == ['1m', '10m', '30m']
     opened = [*_minutes(300, NOW - 10 * 3600), *_minutes(30)]
     said = _told(opened, [])
-    assert said['notes'] == ['2h: it was open, or traded, for 30 minutes of that'] and _rows(said)['2h']['volume_x_usual'] == round((500 / 30) / (sum(row[5] for row in opened) / 330), 2)
+    assert said['notes'] == ['2h: it was open, or traded, for 30 minutes of that'] and _rows(said)['2h']['volume_x_usual'] is None         # of what is traded at that time nothing is known
 
 
 @pytest.mark.parametrize('number, longest', [(366, '1y'), (225, '224 sessions'), (127, '6mo'), (126, '125 sessions'), (31, '30 sessions'), (22, '1mo'), (6, '1w'), (3, 'session'), (2, 'session'), (1, '2h'), (0, '2h')])
@@ -208,6 +207,43 @@ def test_a_minute_that_has_just_begun_is_no_quiet_one():
     said = _told(minutes)
     assert [(row['volume'], row['volume_x_usual']) for name, row in _rows(said).items() if name in ('1m', '10m')] == [(60, 1.0), (600, 1.0)]
     assert (_rows(said)['1m']['change_pct'], _rows(said)['1m']['high'], said['price']) == (4.0, 105.0, 104.0)           # and what it was traded at counts
+
+
+def _shares(day, volume, until=dt.time(20, 0)):
+    """The minutes of a US share from 04:00 to ``until``: ``volume(minute of the day)`` in each."""
+    begins = dt.datetime.combine(day, dt.time(4, 0), trading_windows.zone_of('US/Eastern'))
+    return [[begins.timestamp() + 60 * (at - 240), 100.0, 100.0, 100.0, 100.0, float(volume(at)), 100.0, 5] for at in range(240, until.hour * 60 + until.minute)]
+
+
+def _curve(at):
+    """Ten a minute before the bell and after the close, 3,000 in its first half hour, and a thousand in the others."""
+    return 10 if not 570 <= at < 960 else 3_000 if at < 600 else 1_000
+
+
+@pytest.mark.parametrize('before', [dt.date(2026, 12, 22), dt.date(2026, 12, 18)])                      # the day before, and one that five days ago was the last
+@pytest.mark.parametrize('at, times', [(dt.time(12, 30), 1.0), (dt.time(9, 40), 1.0), (dt.time(9, 25), 1.0), (dt.time(17, 0), 1.0), (dt.time(12, 30), 0.5), (dt.time(9, 31), 2.0)])
+def test_a_minute_is_held_against_that_time_of_the_day_and_not_against_the_night(at, times, before):
+    """F on 2026-12-30: "four times the usual" at every hour of a day that was like the one before, for the average had the night and the early morning
+    in it. XLE had "1.8 times the usual" on half the volume; a desk took such a figure for the confirmation of a break."""
+    today = _shares(dt.date(2026, 12, 23), lambda minute: _curve(minute) * times, at)
+    said = _told([*_shares(before, _curve), *today], _days(), now=today[-1][0] + 60)
+    rows = _rows(said)
+    assert rows['1m']['volume_x_usual'] == times and rows['1m']['volume'] == round(_curve(at.hour * 60 + at.minute - 1) * times)
+    if at.hour == 12:                                        # where the volume changes at once, as at the bell, an average of a quarter of an hour is less exact
+        assert (rows['10m']['volume_x_usual'], rows['30m']['volume_x_usual'], rows['2h']['volume_x_usual']) == (times, times, times)
+
+
+def test_a_clock_that_was_changed_in_between_is_the_clock_there():
+    """New York on Monday 2 November 2026: noon is an hour later in UTC than on the Friday before."""
+    today = _shares(dt.date(2026, 11, 2), _curve, dt.time(9, 40))
+    usual = glance.usual_at([*_shares(dt.date(2026, 10, 30), _curve), *today], ('', 'US/Eastern', '20261102:0930-20261102:1600'))
+    assert (usual(today[-1][0]), usual(today[-11][0]), usual(today[-1][0] - 4 * 86_400)) == (3_000.0, 10.0, None)
+
+
+def test_where_nothing_was_traded_at_that_time_no_figure_is_made_up():
+    today = _shares(dt.date(2026, 12, 23), lambda _minute: 5, dt.time(12, 0))
+    said = _told([*_shares(dt.date(2026, 12, 22), lambda _minute: 0), *today], _days(), now=today[-1][0] + 60)
+    assert {_rows(said)[name]['volume_x_usual'] for name in ('1m', '10m', '30m', '2h')} == {None}
 
 
 def test_the_first_minute_after_a_night_is_not_the_last_one_before_it():
@@ -433,7 +469,7 @@ def test_a_part_of_a_bitcoin_is_a_volume():
 
 def test_a_minute_of_a_bitcoin_has_the_volume_it_had():
     """0.1312 became 0 before it was formatted, and ten such minutes 1 (the twentieth review)."""
-    from trader.data import glance
+    from trader.data import glance, trading_windows
     minutes = [[NOW - 60 * back, 100.0, 101.0, 99.0, 100.0, 0.1312, 100.0, 5] for back in range(30, 0, -1)]
     said = glance.told(minutes, _days(), {}, NOW)
     rows = {row[0]: row[5] for row in said['rows']}
