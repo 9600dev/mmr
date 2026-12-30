@@ -834,6 +834,18 @@ def merge_filters(scan_preset: ScanPreset, custom_filters: Optional[Dict[str, An
 # Local indicator computation (pure pandas, no API)
 # ------------------------------------------------------------------
 
+def since_the_last_jump(closes: List[float]) -> Tuple[List[float], Optional[str]]:
+    """The closes that belong together, and what lies before them. A price that more than halves (to under 0.4 of it) or grows
+    beyond 2.5 times from one session to the next is mostly another thing at the same name: a payout, a merger, a split that
+    the vendor has not put into the closes before it. SLTE paid out 108 dollars a share on 2026-12-15 and went from 116.10 to
+    10.40; an RSI of 7 and an average of 57 made it the first of the names to buy two weeks later."""
+    for at in range(len(closes) - 1, 0, -1):
+        if closes[at - 1] > 0 and not 0.4 <= closes[at] / closes[at - 1] <= 2.5:
+            return closes[at:], (f'its close went from {closes[at - 1]:.6g} to {closes[at]:.6g} in one session, {len(closes) - at} '
+                                 f'session(s) ago (a payout, a merger, a split or a crash), and what is before that says nothing of it now')
+    return closes, None
+
+
 def compute_rsi(closes: List[float], period: int = 14) -> Optional[float]:
     """Wilder's RSI of the last close, from closing prices in time order.
 
@@ -894,6 +906,17 @@ def compute_sma(closes: List[float], window: int) -> Optional[float]:
     if pd.isna(val):
         return None
     return round(float(val), 2)
+
+
+def indicators_of(closes: List[float], needed: List[str]) -> Tuple[Dict[str, Optional[float]], Optional[str]]:
+    """The indicators of a preset from daily closes in time order, and why some are missing where a jump is the reason."""
+    of_it, jump = since_the_last_jump(closes)
+    compute: Dict[str, Callable[[], Optional[float]]] = {
+        'rsi': lambda: compute_rsi(of_it), 'ema_9': lambda: compute_ema(of_it, 9),
+        'sma_20': lambda: compute_sma(of_it, 20), 'sma_50': lambda: compute_sma(of_it, 50)}
+    values = {name: compute[name]() for name in needed if name in compute}
+    without = [name for name, value in values.items() if value is None]
+    return values, f'scored without {", ".join(without)}: {jump}' if jump and without else None
 
 
 # ------------------------------------------------------------------
@@ -1885,16 +1908,10 @@ class IBIdeaScanner:
             symbol = c['ticker']
             bars = history_map.get(symbol, [])
             if bars:
-                closes = [b['close'] for b in bars if b.get('close') is not None]
-                for ind in scan_preset.indicators:
-                    if ind == 'rsi':
-                        c['rsi'] = compute_rsi(closes)
-                    elif ind == 'ema_9':
-                        c['ema_9'] = compute_ema(closes, 9)
-                    elif ind == 'sma_20':
-                        c['sma_20'] = compute_sma(closes, 20)
-                    elif ind == 'sma_50':
-                        c['sma_50'] = compute_sma(closes, 50)
+                values, why = indicators_of([b['close'] for b in bars if b.get('close') is not None], scan_preset.indicators)
+                c.update(values)
+                if why:
+                    self.incomplete.append({'ticker': symbol, 'reason': why})
 
         # 8. Score
         for c in candidates:
@@ -2607,6 +2624,7 @@ class TwelveDataIdeaScanner:
 
         results: Dict[str, Dict[str, Optional[float]]] = {t: {} for t in tickers}
         failed: Dict[str, str] = {}
+        jumped: Dict[str, str] = {}
 
         def fetch_one(ticker: str):
             try:
@@ -2623,16 +2641,9 @@ class TwelveDataIdeaScanner:
                 # wrong indicator values.
                 df = df.sort_index(ascending=True)
                 closes = list(pd.to_numeric(df['close'], errors='coerce').dropna())
-                vals: Dict[str, Optional[float]] = {}
-                for indicator in needed:
-                    if indicator == 'rsi':
-                        vals['rsi'] = compute_rsi(closes, period=14)
-                    elif indicator == 'ema_9':
-                        vals['ema_9'] = compute_ema(closes, window=9)
-                    elif indicator == 'sma_20':
-                        vals['sma_20'] = compute_sma(closes, window=20)
-                    elif indicator == 'sma_50':
-                        vals['sma_50'] = compute_sma(closes, window=50)
+                vals, why = indicators_of(closes, needed)
+                if why:
+                    jumped[ticker] = why
                 return ticker, vals
             except Exception as ex:
                 logger.debug('td indicator fetch failed for %s: %s', ticker, _refusal(ex))
@@ -2645,7 +2656,7 @@ class TwelveDataIdeaScanner:
                 ticker, vals = fut.result()
                 results[ticker].update(vals)
         self.incomplete += [{'ticker': t, 'reason': f'scored without indicators: {why}'}
-                            for t, why in failed.items()]
+                            for t, why in failed.items()] + [{'ticker': t, 'reason': why} for t, why in jumped.items()]
         return results
 
     # ------------------------------------------------------------------
