@@ -20,6 +20,7 @@ WORDS = 'Not allowed to open a position: Regulatory Restrictions'
 REFUSED = ('margin impact could not be computed (whatIfOrder failed: whatIfOrder was refused by the broker: 201 Order rejected - reason:' + WORDS
            + ') — refusing to open new exposure without the leverage check (fail-closed; exits are exempt)')
 NOW = dt.datetime(2026, 12, 25, 15, 8)
+CANADA = 'API/CTCI orders for Canadian products are not allowed'
 
 
 def _proposal(status='FAILED', reason=REFUSED, sec_type='CRYPTO', currency='USD', symbol='BTC', at=NOW):
@@ -33,6 +34,8 @@ def _proposal(status='FAILED', reason=REFUSED, sec_type='CRYPTO', currency='USD'
     ([_proposal(status='REJECTED', reason='test'), _proposal(status='FAILED', reason='Could not determine price'), _proposal()], ['BTC']),     # these say nothing of it
     ([_proposal(reason=REFUSED.replace(WORDS, 'The price does not conform to the minimum price variation'))], []),
     ([_proposal(reason=REFUSED.replace(WORDS, 'No trading permission.'), sec_type='FUT', symbol='MES'), _proposal()], ['MES', 'BTC']),
+    ([_proposal(reason=REFUSED.replace(WORDS, CANADA), sec_type='STK', currency='CAD', symbol='ENB')], ['ENB']),
+    ([_proposal(reason=REFUSED.replace(WORDS, 'Fractional-sized orders are not allowed'), sec_type='STK')], []),
     ([_proposal(currency='AUD'), _proposal()], ['BTC', 'BTC']), ([], [])])
 def test_what_is_refused_for_want_of_permission(proposals, refused):
     assert [each.symbol for each in refused_for_want_of_permission(proposals)] == refused
@@ -76,6 +79,17 @@ def test_a_refused_proposal_keeps_why_and_the_next_one_is_told(mmr, monkeypatch)
         assert cli._not_permitted_note(mmr, SimpleNamespace(**other)) is None
     monkeypatch.setattr(mmr, '_portfolio_state_with_currencies', lambda reporting=False: (_state(), 'CAD', ['CAD']))
     assert mmr.session_status()['not_permitted'] == [f'IB refused an opening in BTC (CRYPTO USD) on {dt.datetime.now():%Y-%m-%d}: {WORDS}']
+
+
+def test_of_shares_only_what_is_said_of_all_in_that_currency_is_told():
+    """A share in Toronto, 2026-12-30: no order for one goes out by the API on this account. New York's are traded, and one that is refused there is no
+    word of another."""
+    kept = [_proposal(reason=REFUSED.replace(WORDS, CANADA), sec_type='STK', currency='CAD', symbol='ENB'), _proposal(sec_type='STK', symbol='XYZ')]
+    asked = SimpleNamespace(refused_for_want_of_permission=lambda: refused_for_want_of_permission(kept))
+    note = cli._not_permitted_note(asked, SimpleNamespace(sectype='STK', currency='cad'))
+    assert note == f'IB refused an opening in ENB (STK CAD) on 2026-12-25: {CANADA}. This one will be refused as well unless the account may trade it by now'
+    for other in ({'currency': 'USD'}, {'currency': None}, {}, {'currency': 'CAD', 'strike': 70.0}):
+        assert cli._not_permitted_note(asked, SimpleNamespace(sectype='STK', **other)) is None
 
 
 def _state():

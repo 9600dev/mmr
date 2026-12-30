@@ -4885,12 +4885,15 @@ def _no_quote_note(mmr) -> Optional[str]:
 
 
 def _not_permitted_note(mmr, args) -> Optional[str]:
-    """What IB said to the last order of this kind on this account. Of shares nothing: they are traded, and one of them is no word of another."""
-    kind = str(args.sectype or 'STK').upper()
-    if kind == 'STK' and getattr(args, 'strike', None) is None:
+    """What IB said to the last order of this kind on this account. Of shares only what it said of all in a currency ("orders for
+    Canadian products are not allowed", 2026-12-30): they are traded, and one of them is no word of another."""
+    kind, currency = str(args.sectype or 'STK').upper(), str(getattr(args, 'currency', None) or '').upper()
+    of_shares = kind == 'STK' and getattr(args, 'strike', None) is None
+    if of_shares and not currency:
         return None
     kinds = ('OPT', 'FOP') if getattr(args, 'strike', None) is not None else (kind,)
-    refused = [each for each in mmr.refused_for_want_of_permission() if each.sec_type in kinds]
+    refused = [each for each in mmr.refused_for_want_of_permission()
+               if each.sec_type in kinds and (not of_shares or each.currency == currency and 'products are not allowed' in each.reason)]
     return f'{in_words(refused[0])}. This one will be refused as well unless the account may trade it by now' if refused else None
 
 

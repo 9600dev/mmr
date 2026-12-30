@@ -9,7 +9,7 @@ import re
 from typing import Any, Iterable, List, NamedTuple, Optional
 
 _PREVIEW = re.compile(r'whatIfOrder was refused by the broker: (\d+) (.+?)\) — refusing to open new', re.S)
-_PERMISSION = re.compile(r'regulatory restriction|trading permission|not allowed to open|no permission|not permitted', re.I)
+_PERMISSION = re.compile(r'regulatory restriction|trading permission|not allowed to open|no permission|not permitted|products are not allowed', re.I)
 
 
 class Refused(NamedTuple):
