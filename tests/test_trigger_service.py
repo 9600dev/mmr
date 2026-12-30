@@ -246,6 +246,7 @@ def test_an_agent_has_one_name_whatever_stands_around_it(served, mmr):
     mmr('add', 'mine', '--signal', 'any', '--expires', '1h', '--as', ' night ')
     _record(served, EventType.SIGNAL)
     assert mmr('wait', '--as', 'night ', '--timeout', '10')['call'] == 1 and [each['agent'] for each in mmr('calls', '--as', ' night')] == ['night']
+    assert [each['agent'] for each in mmr('calls')] == ['night'] and mmr('calls', '--as', 'default') == []      # whose is not stated: everybody's, as `list` and `results`
     assert mmr('list', '--as', ' night ', '--all')['triggers'][0]['name'] == 'mine'
 
 

@@ -159,8 +159,8 @@ def add_parser(sub: Any, formatter: Any) -> None:
 
     def action(name: str, words: str) -> Any:
         made = actions.add_parser(name, help=words, epilog=EXAMPLES if name in ('add', 'wait') else None, formatter_class=formatter)
-        made.add_argument('--as', dest='agent', default=None if name in ('list', 'results') else 'default',
-                          help='Whose triggers: a name of your own' + (' (everybody\'s if none is stated)' if name in ('list', 'results') else ' (default: default)'))
+        made.add_argument('--as', dest='agent', default=None if name in ('list', 'results', 'calls') else 'default',
+                          help='Whose triggers: a name of your own' + (' (everybody\'s if none is stated)' if name in ('list', 'results', 'calls') else ' (default: default)'))
         return made
 
     listed = action('list', 'The active triggers and how each one stands')
@@ -561,8 +561,8 @@ def handle(args: argparse.Namespace, config: Dict[str, Any], say: Callable[..., 
             say(answer, f'Limits of {agent}', [f'{agent}: at most {answer["max_per_day"]} calls in 24 hours, {answer["min_gap_s"]:g} s or more between two'])
         elif action == 'calls':
             answer = dated(client.ask('calls', agent, args.limit))
-            say(answer, f'Calls of {agent}', [
-                f'#{call["call"]}  {call["given_at"]}  {", ".join(signal["trigger"] for signal in call["signals"])}  '
+            say(answer, f'Calls of {agent}' if agent else 'Calls', [
+                f'#{call["call"]}  {call["given_at"]}  ' + (f'({call["agent"]})  ' if agent is None and call['agent'] != 'default' else '') + f'{", ".join(signal["trigger"] for signal in call["signals"])}  '
                 f'{call["outcome"] or ("done" if call["done_at"] else "not done")}' for call in answer] or ['No call yet'])
         elif action == 'wait':                               # an LLM reads this as well
             _wait(args, agent, client, lambda document, title, lines: say(private.stripped(document), title, [private.without(line) for line in lines]))

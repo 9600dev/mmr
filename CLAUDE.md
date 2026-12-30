@@ -671,7 +671,7 @@ triggers add up --price "AAPL above 200" --currency USD --expires 6h --ask "Buy?
 triggers add fills --order any --expires 5d --repeat      # also --signal "orb_*", --position "any loses 5%", or --when with a condition in JSON
 triggers wait --timeout 10m                  # blocks until something fires, prints it and ends; next time with --done N
 triggers list                                # what is watched and how each one stands; triggers remove NAME
-triggers calls                               # the calls that were made, with their outcomes
+triggers calls                               # the calls that were made, with their outcomes; --as NAME for one desk
 triggers results                             # what called LLMs traded: what was expected, what came, and how good the chances were that they gave
 triggers limit --max-per-day 50 --min-gap 5m # how often an agent is called at most
 triggers run --with claude --model sonnet    # with no session open: calls an LLM for every signal; its only tool is `mmr`, through trader/triggers/gate.py

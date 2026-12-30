@@ -4753,8 +4753,8 @@ def _bare_shares_note(symbol: str, left: float, short: bool = False, con_id: Opt
 # Said where a trade of a currency pair is proposed and where one was sent: what
 # can come of it comes later, on orders that have nothing to do with it.
 CURRENCY_DAY_NOTE = ("IB puts the whole amount of a currency trade into the account's daily figure for a while. The daily-loss check takes it "
-                     'out again, and counts what the trade really won or lost. It cannot for one that was filled before the trader last '
-                     'started or was made elsewhere: a purchase can then refuse every new position until IB takes it out itself '
+                     'out again, and counts what the trade really won or lost. It cannot for one that was made elsewhere, or was filled '
+                     'while the trader was not running: a purchase can then refuse every new position until IB takes it out itself '
                      '(exits still go out; `mmr status` says so while it lasts)')
 
 
@@ -11253,7 +11253,7 @@ def daily_loss_line(raw: Any) -> Optional[str]:
     ours = daily_figure_line(raw)
     return (f'every new position is refused: the account is at {figure:,.2f} for the day, past max_daily_loss '
             f'{limit:,.0f} (account base currency). Exits still go out. '
-            + (ours or 'If a currency was bought elsewhere, or before the trader last started, IB can have its whole amount in that figure for a while'))
+            + (ours or 'If a currency was bought elsewhere, or while the trader was not running, IB can have its whole amount in that figure for a while'))
 
 
 def daily_figure_line(raw: Any) -> Optional[str]:
