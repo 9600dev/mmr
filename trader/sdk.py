@@ -495,6 +495,21 @@ def price_magnifier(definition: Any) -> int:
     return usable_magnifier(getattr(definition, 'priceMagnifier', None)) or 1
 
 
+def with_a_word_on_the_book(q: dict) -> dict:
+    """A quote with ``quote_note`` where its bid or its ask is more than a tenth from the last trade.
+
+    Without a subscription for Toronto IB sends the quotes of one small venue there and calls them live: SHOP had a bid of
+    167.88 and no ask on 2026-12-30 while it traded at 255.94, and RY 7,371 shares of volume. A market order meets such a
+    price, and a size or a value is taken from it."""
+    last = num_or_none(q.get('last'))
+    if last is None or not last > 0:
+        return q
+    away = [f'the {side} of {figure_in_full(q[side])} is {abs(price / last - 1):.0%} {"below" if price < last else "above"} the last trade'
+            for side, price in ((side, num_or_none(q.get(side))) for side in ('bid', 'ask')) if price is not None and price > 0 and round(abs(price / last - 1), 6) > .1]
+    return q if not away else {**q, 'quote_note': ' and '.join(away) + ': a thin book, or the quote of one small venue only (IB sends no more where '
+                                                 'this account has no subscription for the market). An order at the market can fill there: state a limit'}
+
+
 def normalize_ib_quote(q: dict) -> dict:
     """Common snapshot schema for IB quotes (see MMR.snapshot).
 
@@ -5820,7 +5835,7 @@ class MMR:
                 con_id = tc.conId
 
         magnifier = price_magnifier(getattr(self, 'last_resolved', None))
-        return self._strip_own_quotes([normalize_ib_quote({
+        return with_a_word_on_the_book(self._strip_own_quotes([normalize_ib_quote({
             'source': 'ib',
             'symbol': sym,
             'conId': con_id,
@@ -5843,7 +5858,7 @@ class MMR:
             'exchange': getattr(contract, 'primaryExchange', '') or getattr(contract, 'exchange', ''),
             'currency': getattr(contract, 'currency', ''),
             **not_live(ticker),              # nothing where it is live
-        })])[0]
+        })])[0])
 
     def recent(self, symbol: Union[str, int], seconds: float, bar_size: str = '', ticks: bool = False, quotes: bool = False,
                exchange: str = '', currency: str = '', sec_type: str = 'STK') -> dict:
@@ -6010,7 +6025,7 @@ class MMR:
         if failed is not None:
             failed += [row for row in rows if 'wrong' in row]
             rows = [row for row in rows if 'wrong' not in row]
-        return self._strip_own_quotes([normalize_ib_quote(dict(r)) for r in rows])
+        return [*map(with_a_word_on_the_book, self._strip_own_quotes([normalize_ib_quote(dict(r)) for r in rows]))]
 
     def snapshots_by_symbol(self, symbols: list[str], exchange: str = '',
                             currency: str = '', delayed: bool = False) -> Dict[str, Optional[dict]]:

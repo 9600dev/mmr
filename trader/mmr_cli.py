@@ -5583,6 +5583,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             parts.append(f'last {last:g}')
         if parts:
             console.print(f'[dim]  Snapshot: {" / ".join(parts)}[/dim]')
+        if snapshot_info.get('quote_note'):
+            console.print(f'[yellow]  {escape(str(snapshot_info["quote_note"]))}[/yellow]')
 
     if leverage_info:
         current = leverage_info.get('current_leverage', 0)
