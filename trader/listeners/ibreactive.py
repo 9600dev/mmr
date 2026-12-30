@@ -2025,7 +2025,7 @@ class IBAIORx():
         }
 
     async def get_snapshots_batch(self, contracts: list[Contract], delayed: bool = False,
-                                  quote_only: bool = False) -> list[dict]:
+                                  quote_only: bool = False, why: bool = False) -> list[dict]:
         """Get snapshots for many contracts in parallel.
 
         Previously this was sequential — at ``get_snapshot``'s ~4s
@@ -2037,6 +2037,8 @@ class IBAIORx():
 
         Failures don't abort the batch — symbols that fail get omitted
         from the result (logged at WARNING). Matches the prior contract.
+        With ``why`` such a symbol has a row of its own, with ``wrong`` and no
+        price: what a person who asked for it is told.
         """
         more = {name: True for name, wanted in (('quote_only', quote_only), ('one_of_many', len(contracts) > 1)) if wanted}
 
@@ -2055,7 +2057,8 @@ class IBAIORx():
                     )
                 else:
                     logging.warning(f'Snapshot failed for {contract.symbol}: {ex}')
-                return None
+                return {'symbol': contract.symbol, 'conId': contract.conId, 'exchange': contract.primaryExchange or contract.exchange,
+                        'currency': contract.currency, 'wrong': ib_informational.refusal_in_words(ex) or msg or type(ex).__name__} if why else None
 
         with asked_for(MANY if len(contracts) > 1 else None):
             gathered = await asyncio.gather(*(_one(c) for c in contracts), return_exceptions=False)

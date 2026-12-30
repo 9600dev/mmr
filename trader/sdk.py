@@ -5893,8 +5893,10 @@ class MMR:
 
     def snapshot_batch(self, symbols: list[str], exchange: str = '',
                        currency: str = '', source: str = 'ib',
-                       delayed: bool = False) -> list[dict]:
-        """Get price snapshots for multiple *symbols* in one batch.
+                       delayed: bool = False, failed: Optional[list] = None) -> list[dict]:
+        """Get price snapshots for multiple *symbols* in one batch. A name that IB
+        gave no quote for is in no row: with ``failed``, a list, it is put there,
+        with IB's reason (``wrong``).
 
         Parameters
         ----------
@@ -5966,8 +5968,11 @@ class MMR:
         # Live quotes unless asked otherwise — this was hard-coded delayed=True,
         # silently serving 15-minute-old prices from `snapshot-batch`.
         rows = consume(
-            self._rpc.rpc(return_type=list[dict]).get_snapshots_batch(contracts, delayed)
+            self._rpc.rpc(return_type=list[dict]).get_snapshots_batch(contracts, delayed, **({} if failed is None else {'why': True}))
         ) or []
+        if failed is not None:
+            failed += [row for row in rows if 'wrong' in row]
+            rows = [row for row in rows if 'wrong' not in row]
         return self._strip_own_quotes([normalize_ib_quote(dict(r)) for r in rows])
 
     def snapshots_by_symbol(self, symbols: list[str], exchange: str = '',

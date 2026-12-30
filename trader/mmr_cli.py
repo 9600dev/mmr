@@ -3950,13 +3950,18 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
 
         elif cmd == 'snapshot-batch':
             source = _effective_snapshot_source(args)
+            failed: list = []           # a name without a quote was in no row, and nothing said so: `No data` for two shares of Tokyo
             results = mmr.snapshot_batch(args.symbols, exchange=args.exchange,
                                           currency=args.currency, source=source,
-                                          delayed=getattr(args, 'delayed', False))
+                                          delayed=getattr(args, 'delayed', False), **({'failed': failed} if source == 'ib' else {}))
             title = 'Snapshots' + (f' ({source})' if source != 'ib' else '')
+            if failed and not results:
+                _set_exit_code(1)
             if _json_mode:
-                print(_json_dumps({"data": results, "title": title}))
+                print(_json_dumps({"data": results, "title": title, **({'failed': failed} if failed else {})}))
             else:
+                for row in failed:
+                    _print_words(f'{row["symbol"]}: {row["wrong"]}', 'yellow')
                 import pandas as pd
                 shown = ['symbol', 'last', 'change_pct', 'bid', 'ask', 'open', 'high', 'low', 'previous_close',
                          'volume', 'exchange', 'currency']

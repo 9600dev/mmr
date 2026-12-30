@@ -287,11 +287,11 @@ def refusal_in_words(error: Any) -> Optional[str]:
     if read is None:
         return None
     code, said, contract = int(read.group(1)), read.group(2).strip(), read.group(3) or ''
-    if code in (NO_MARKET_DATA_SUBSCRIPTION, NOR_DELAYED_ENABLED):
+    if code in (NO_MARKET_DATA_SUBSCRIPTION, NOR_DELAYED_ENABLED, DELAYED_DATA_COMES):
         venue = re.search(r"primaryExchange='([^']+)'", contract) or re.search(r"exchange='([^']+)'", contract)
         return ('this IB account has no market data subscription for '
                 + (venue.group(1) if venue else 'this instrument') + f' (IB error {code})'
-                + ('; prices of 15 minutes ago it does have: --delayed' if 'Delayed market data is available' in said else
+                + ('; prices of 15 minutes ago it does have: --delayed' if code == DELAYED_DATA_COMES or 'Delayed market data is available' in said else
                    '; it may have prices of 15 minutes ago: --delayed' if code == NOR_DELAYED_ENABLED else ''))
     return f'IB refused the request (error {code}): {said}'
 

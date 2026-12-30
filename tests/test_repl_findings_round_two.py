@@ -108,6 +108,9 @@ def test_other_words_of_ib_keep_their_text_and_other_errors_are_not_ibs():
         'this IB account has no market data subscription for this instrument (IB error 354); prices of 15 minutes ago it does have: --delayed')
     assert refusal_in_words(Exception(IBAIORxError(3, 10168, 'Requested market data is not subscribed. Delayed market data is not enabled.', None))) == (
         'this IB account has no market data subscription for this instrument (IB error 10168); it may have prices of 15 minutes ago: --delayed')
+    # The third of them, to a request that takes live prices alone: IB has delayed ones, and says that it sends them (Tokyo, 2026-12-29).
+    assert refusal_in_words(Exception(IBAIORxError(3, 10167, 'Requested market data is not subscribed. Displaying delayed market data.', None))) == (
+        'this IB account has no market data subscription for this instrument (IB error 10167); prices of 15 minutes ago it does have: --delayed')
     assert refusal_in_words(ValueError('errorCode: 354')) is None
 
 
