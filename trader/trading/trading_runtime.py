@@ -2074,10 +2074,30 @@ class Trader():
                 return                          # a connection of its own has streams of its own; and what is cut again says so when it is back
             self._streams_owed[1].asked()
             count = self.client.renew_streams()
+            self._quotes_gone_here(ib).all_asked()
             logging.info('asked IB anew for %d market data streams after an outage: those that it had left open tell of trades, and no longer of bid and ask', count)
         except Exception as ex:
             logging.error('the market data streams could not be asked for anew after an outage (%s): the bid and ask of what is held can be those of '
                           'before it, until trader_service is restarted', _named(ex))
+
+    def _quotes_gone_here(self, ib: Any) -> ib_farms.QuotesGone:
+        if self.__dict__.get('_quotes_gone', (None, None))[0] is not ib:
+            self._quotes_gone = (ib, ib_farms.QuotesGone())
+        return self._quotes_gone[1]
+
+    def _look_for_lost_quotes(self) -> None:
+        """At every pulse: a stream that tells of trades and not of bid and ask is asked for anew (``ib_farms.QuotesGone``). Never raises."""
+        try:
+            ib = self.client.ib
+            if ib.isConnected() is not True or self._ib_upstream_connected is not True:
+                return
+            due = self._quotes_gone_here(ib).look(time.monotonic(), self.client.what_streams_tell())
+            if due:
+                names, turn = self.client.renew_some_streams(due), max(due.values())
+                (logging.warning if turn == 4 else logging.info)(
+                    'asked IB anew for the stream of %s: new trades, and no new bid and ask (time %d in a row)', ', '.join(names), turn)
+        except Exception as ex:
+            logging.warning('whether the streams still tell of bid and ask could not be seen: %s', _named(ex))
 
     def _on_ib_error(self, error: IBAIORxError):
         """Track IB upstream connectivity from error codes.
@@ -11585,6 +11605,7 @@ class Trader():
         # the instant of its connection is judged here (_note_login).
         self._note_login(getattr(getattr(self, 'client', None), 'ib', None), at_pulse=True)
         self._expire_stream_views()
+        self._look_for_lost_quotes()
         self._keep_order_fees()
         try:
             book = getattr(self, 'book', None)

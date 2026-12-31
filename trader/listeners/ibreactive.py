@@ -26,7 +26,7 @@ from trader.listeners.ib_history_worker import IBHistoryWorker
 from trader.objects import BarSize, TickList, WhatToShow
 from trader.trading import price_unit_registry
 from collections import deque
-from typing import Callable, cast, Deque, Dict, Iterator, List, Optional, Set, Tuple, TypeVar, Union
+from typing import Any, Callable, cast, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple, TypeVar, Union
 
 from decimal import Decimal
 
@@ -541,8 +541,8 @@ class IBAIORx():
             return 'clear'
         return 'resubscribe'
 
-    def _resubscribe_market_data(self) -> int:
-        """Re-issue reqMktData for every active streaming subscription.
+    def _resubscribe_market_data(self, only: Optional[List[Contract]] = None) -> int:
+        """Re-issue reqMktData for every active streaming subscription (or for ``only`` these).
 
         The subscription set comes from ``ib.tickers()`` — ib_async keeps one
         Ticker per requested contract for the life of the session, so it knows
@@ -569,13 +569,13 @@ class IBAIORx():
         permanent stream against IB's ~100-line allowance). ``ib.tickers()``
         (live streams only, in ib_async 3) remains the fallback when nothing
         recorded a stream, which is the 2026-07-27 lesson above."""
-        contracts = list(self._streaming_contracts.values())
-        if not contracts:
+        contracts = list(self._streaming_contracts.values()) if only is None else only
+        if not contracts and only is None:
             try:
                 contracts = [t.contract for t in self.ib.tickers() if t.contract is not None]
             except Exception:
                 contracts = []
-        if not contracts:
+        if not contracts and only is None:
             contracts = list(self.contracts_cache.keys())
         for c in contracts:
             self._cancel_stream_quietly(c)
@@ -610,6 +610,26 @@ class IBAIORx():
         """Every stream cancelled and asked for again, behind whatever an order asks for (``Trader._ask_for_the_streams_anew``)."""
         with asked_for(MANY):
             return self._resubscribe_market_data()
+
+    def what_streams_tell(self) -> Dict[int, Tuple[Optional[Tuple[Optional[float], ...]], Optional[Tuple[Optional[float], ...]]]]:
+        """Of every stream that has bid and ask (an index has none): both with their sizes, and the last trade with the day's volume
+        (``ib_farms.QuotesGone``). Not of one that somebody opened for a moment, or waits for a quote of."""
+        def told(*values: Any) -> Optional[Tuple[Optional[float], ...]]:
+            numbers = tuple(num_or_none(value) for value in values)
+            return None if numbers[0] is None and numbers[1] is None else numbers
+        out = {}
+        for key, contract in list(self._streaming_contracts.items()):
+            ticker = None if contract.secType == 'IND' or key in self._shortable_readers or self._quote_waits.get(key) else self.ib.ticker(contract)
+            if ticker is not None:
+                out[key] = (told(ticker.bid, ticker.ask, ticker.bidSize, ticker.askSize), told(ticker.last, ticker.volume))
+        return out
+
+    def renew_some_streams(self, keys: Iterable[int]) -> List[str]:
+        """Those cancelled and asked for again, as in ``renew_streams``. Their symbols."""
+        some = [self._streaming_contracts[key] for key in keys if key in self._streaming_contracts]
+        with asked_for(MANY):
+            self._resubscribe_market_data(some)
+        return [contract.symbol or str(contract.conId) for contract in some]
 
     # IB looks at the market-data type when it SERVES a request, not when the request arrives: 0.3 s later for one,
     # 0.8 s for the last of three (paper gateway, 2026-12-23). The type was put back to live in the same breath, so

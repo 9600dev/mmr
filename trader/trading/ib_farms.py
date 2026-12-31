@@ -30,7 +30,8 @@ That is still not ``ib_upstream_connected = False`` - only IB's own 1100 is.
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Mapping, Optional, Tuple
 
 MARKET_DATA, HISTORICAL_DATA, SECURITY_DEFINITIONS = 2103, 2105, 2157
 
@@ -174,3 +175,65 @@ class StreamsOwed:
 
     def asked(self) -> None:
         self._lost, self._back = set(), False
+
+
+Told = Optional[Tuple[Optional[float], ...]]     # bid, ask and their sizes; or the last trade and the day's volume. None: nothing of it
+
+
+@dataclass
+class _Seen:
+    quote: Told                                 # the last one that was told, also while there is none
+    trade: Told
+    gone: bool                                  # no quote at the last look
+    still: int = 0                              # looks at which there was a new trade and no new quote, one after the other
+    asked: int = 0                              # times it was asked for since the quote moved
+    not_before: float = 0.0
+
+
+class QuotesGone:
+    """Which streams of ONE gateway connection tell of trades and not of bid and ask any more, looked at with every pulse.
+
+    To ask once (``StreamsOwed``) was not enough: on 2026-12-31 nineteen streams were asked for anew ten seconds after the 1102,
+    and an hour later nine of them had told of trades alone. Cancelled and asked for again they had bid and ask within a second. After
+    a cut that was made on purpose, an hour later, no stream had lost its quote: it does not follow from the outage which ones do.
+    A stream that trades has both, so what is wrong shows without knowing why: a new trade, seen at two looks that found no
+    quote; or new trades at ``STILL`` looks in a row and the quote with its sizes the same at each. The second can be true of a
+    thin name: what is asked for in vain waits twice as long each time."""
+    STILL = 4
+    PAUSE_S, LONGEST_PAUSE_S = 60.0, 1800.0
+
+    def __init__(self) -> None:
+        self._seen: Dict[int, _Seen] = {}
+
+    def look(self, now: float, streams: Mapping[int, Tuple[Told, Told]]) -> Dict[int, int]:
+        """Those to be asked for now, each with how many times in a row that makes."""
+        self._seen = {key: seen for key, seen in self._seen.items() if key in streams}
+        due: Dict[int, int] = {}
+        for key, (quote, trade) in streams.items():
+            seen = self._seen.get(key)
+            if seen is None:
+                self._seen[key] = _Seen(quote, trade, quote is None)
+                continue
+            traded = trade is not None and seen.trade is not None and trade != seen.trade
+            if quote is not None and quote != seen.quote:
+                seen.quote, seen.still, seen.asked, seen.not_before = quote, 0, 0, 0.0
+            elif (quote is None) is not seen.gone:
+                seen.still = 0
+            elif traded:
+                seen.still += 1
+            seen.gone, seen.trade = quote is None, trade or seen.trade
+            if seen.still >= (1 if seen.gone else self.STILL) and now >= seen.not_before:
+                seen.asked += 1
+                seen.not_before = now + min(self.PAUSE_S * 2 ** seen.asked, self.LONGEST_PAUSE_S)
+                self._begins(seen)
+                due[key] = seen.asked
+        return due
+
+    def all_asked(self) -> None:
+        """Every stream begins anew: what it told before says nothing about it."""
+        for seen in self._seen.values():
+            self._begins(seen)
+
+    @staticmethod
+    def _begins(seen: _Seen) -> None:
+        seen.still, seen.gone = 0, False
