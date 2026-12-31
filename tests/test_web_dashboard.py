@@ -479,7 +479,7 @@ def test_a_page_of_old_figures_says_that_it_is_one(client, status, said):
     """2026-12-31: 40 minutes without IBKR, and the page had its figures and `No active risk warnings`."""
     c, fake = client
     fake.status = lambda: status
-    text = ' '.join(c.get('/').text.split())
+    text = ' '.join(re.sub(r'<[^>]+>', '', c.get('/').text).split())
     assert said in text if said else 'Cut off from IBKR' not in text
 
 
