@@ -6,7 +6,6 @@ from trader.common.logging_helper import log_method, setup_logging
 
 logging = setup_logging(module_name='portfolio')
 
-import datetime as dt
 import math
 
 from typing import Dict, List, Optional, Tuple
@@ -42,7 +41,6 @@ class Portfolio():
         self.positions: Dict[Tuple[str, Contract], Position] = {}
         self.portfolio_items: Dict[Tuple[str, Contract], PortfolioItem] = {}
         self.ib_account = ib_account
-        self.told_at: Dict[Tuple[str, int], dt.datetime] = {}       # when the row of a holding came last
 
     def add_position(self, position: Position) -> None:
         if self.ib_account and position.account != self.ib_account:
@@ -66,7 +64,6 @@ class Portfolio():
             logging.debug('updating portfolio item {}'.format(portfolio_item))
 
         self.portfolio_items[key] = portfolio_item
-        self.told_at[(portfolio_item.account, portfolio_item.contract.conId)] = dt.datetime.now()
 
     def get_portfolio_items(self) -> List[PortfolioItem]:
         return list(self.portfolio_items.values())

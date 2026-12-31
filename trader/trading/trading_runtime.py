@@ -1779,6 +1779,9 @@ class Trader():
         # session) and at DEBUG it dominated trader_service_<ts>.log.
         logging.log(TRACE, '__update_portfolio')
         self.portfolio.add_portfolio_item(portfolio_item=portfolio_item)
+        # Which live result of it was there already: another one, later on, is newer than this row (_get_portfolio_summary_sync).
+        key = str((portfolio_item.account, portfolio_item.contract.conId))
+        self.__dict__.setdefault('_live_when_the_row_came', {})[key] = getattr(getattr(self, 'pnl', None), 'cache_last_updated', {}).get(key)
         # Schedule the async universe update onto the trader's main loop even
         # when this callback fires on an IB/eventkit thread. The old code fell
         # back to a *synchronous* disk-IO path in that case, which blocked
@@ -12500,9 +12503,8 @@ class Trader():
 
         def last_told(item: PortfolioItem) -> Tuple[float, float, float]:
             try:
-                key, row_at = str((item.account, item.contract.conId)), self.portfolio.told_at.get((item.account, item.contract.conId))
-                live_at = self.pnl.cache_last_updated.get(key)
-                return as_last_told(item, self.pnl.cache.get(key), live_at is not None and row_at is not None and live_at >= row_at)
+                key, before = str((item.account, item.contract.conId)), self.__dict__.get('_live_when_the_row_came', {})
+                return as_last_told(item, self.pnl.cache.get(key), key in before and self.pnl.cache_last_updated.get(key) != before[key])
             except Exception as ex:             # an exit asks for these rows as well: they are given, whatever is wrong with the other
                 logging.log(TRACE, 'the row of %s is given as it is: %s', getattr(item.contract, 'symbol', '?'), _named(ex))
                 return num(item.marketPrice), num(item.marketValue), num(item.unrealizedPNL)

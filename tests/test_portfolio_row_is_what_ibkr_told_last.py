@@ -2,7 +2,6 @@
 
 IBKR marks the row every three minutes and tells the result of the position every second. A desk that asked how its trade stood was
 told -0.04 USD while 32 TSLA had lost 16; the result of the day, in the next column, had it."""
-import datetime as dt
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -45,6 +44,14 @@ def test_where_the_two_do_not_belong_together_the_row_stays_as_it_is(row, live):
     assert as_last_told(row, live, True) == (row.marketPrice, row.marketValue, row.unrealizedPNL)
 
 
+async def _nothing():
+    pass
+
+
+def _comes(trader, row):
+    trader._Trader__update_portfolio(row)
+
+
 @pytest.fixture
 def trader(monkeypatch):
     trader = object.__new__(Trader)
@@ -52,15 +59,9 @@ def trader(monkeypatch):
     trader.portfolio = Portfolio(ACCOUNT)
     trader.pnl = DataClassCache(lambda pnl: str((pnl.account, pnl.conId)))
     trader.client = SimpleNamespace(ib=SimpleNamespace(portfolio=lambda account='': trader.portfolio.get_portfolio_items()))
-    clock = SimpleNamespace(now=dt.datetime(2026, 12, 31, 10, 26, 35))
-
-    class Clock(dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            clock.now += dt.timedelta(seconds=1)
-            return clock.now
-    monkeypatch.setattr('trader.trading.portfolio.dt', SimpleNamespace(datetime=Clock))
-    monkeypatch.setattr('trader.common.dataclass_cache.dt', SimpleNamespace(datetime=Clock))
+    monkeypatch.setattr(trader, 'update_portfolio_universe', lambda item: _nothing(), raising=False)
+    monkeypatch.setattr(trader, '_update_portfolio_universe_sync', lambda item: None, raising=False)
+    trader._main_loop = None
     return trader
 
 
@@ -70,14 +71,16 @@ def _said(trader):
 
 
 def test_the_portfolio_of_the_service_goes_by_the_later_of_the_two(trader):
-    trader.portfolio.add_portfolio_item(_row())
+    _comes(trader, _row())
     assert _said(trader)[:3] == (389.47, 12463.04, -0.04)                   # nothing of the other yet
     trader.pnl.update(_live())
     assert _said(trader) == (388.958737, 12446.68, -16.4, -16.36, 32.0, 389.471253)
-    trader.portfolio.add_portfolio_item(_row(price=388.4, value=12428.8, unrealized=-34.28))
+    _comes(trader, _row(price=388.4, value=12428.8, unrealized=-34.28))
     assert _said(trader)[:3] == (388.4, 12428.8, -34.28)                    # and the live one, should it have died, holds nothing up
     trader.pnl.post_all()                                                   # said once more to who listens: it did not come anew
     assert _said(trader)[:3] == (388.4, 12428.8, -34.28)
+    trader.pnl.update(_live(value=12430.0, unrealized=-33.08))
+    assert _said(trader)[:3] == (388.4375, 12430.0, -33.08)
 
 
 def test_a_row_that_never_came_through_the_service_is_said_as_it_is(trader):
@@ -86,13 +89,13 @@ def test_a_row_that_never_came_through_the_service_is_said_as_it_is(trader):
     assert _said(trader)[:3] == (389.47, 12463.04, -0.04)
 
 
-@pytest.mark.parametrize('broken', ['told_at', 'cache_last_updated', 'position'])
+@pytest.mark.parametrize('broken', ['_live_when_the_row_came', 'cache_last_updated', 'position'])
 def test_an_exit_has_its_row_whatever_is_wrong_with_the_other(trader, broken):
     """`mmr close` reads the holding here."""
-    trader.portfolio.add_portfolio_item(_row())
+    _comes(trader, _row())
     trader.pnl.update(_live())
     if broken == 'position':
         trader.pnl.cache = {key: SimpleNamespace(dailyPnL=-16.36, position=object(), value=1.0, unrealizedPnL=1.0) for key in trader.pnl.cache}
     else:
-        delattr(trader.portfolio if broken == 'told_at' else trader.pnl, broken)
+        delattr(trader if broken == '_live_when_the_row_came' else trader.pnl, broken)
     assert _said(trader) == (389.47, 12463.04, -0.04, -16.36, 32.0, 389.471253)

@@ -1663,7 +1663,7 @@ CLOCK_READS = {
         'ProposalStore.stale_approved': (1, CALENDAR, 'likewise, for the report of stale APPROVED ones'),
     },
     'trader.common.dataclass_cache': {
-        'DataClassCache.update': (1, STAMP, 'when a PnL row last changed; nothing reads it'),
+        'DataClassCache.update': (1, STAMP, 'when a PnL row last changed: asked only whether it is another one than when the row of the portfolio came'),
     },
     'trader.data.db_backup': {
         '_utcnow': (1, IDLE, _BACKUP),
