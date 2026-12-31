@@ -47,6 +47,28 @@ def test_what_the_broker_holds(command, argv, expected):  # noqa: F811
     assert command.protect(*argv)['success'] is True and _at_the_broker(command) == expected
 
 
+FROM_HERE = ('from 10, where IB has it now, it has {} to its target and {} to its stop: to be worth holding it needs a chance of {} to get there first, '
+             'and more by the cost of the exit')
+
+
+@pytest.mark.parametrize('stop, target, said', [('9', '12', ('2', '1', '33%')), ('9', '10.5', ('0.5', '1', '67%'))])
+def test_the_answer_says_what_is_left_to_gain_and_to_lose(command, stop, target, said):  # noqa: F811
+    """Two desks of 2026-12-30 pulled a target closer "to be within reach" and left the stop where it was: what had been 1.50 against 0.70 of CSL
+    was 0.69 against 0.74 then, and the fee of the exit. Both lost."""
+    assert command.protect('AUDIT', '--stop', stop, '--take-profit', target)['notes'][-1] == FROM_HERE.format(*said)
+
+
+def test_of_a_short_it_is_the_other_way_round():
+    assert cli._odds_from_here(136.0, 136.35, 135.15, -1).startswith('from 136, where IB has it now, it has 0.85 to its target and 0.35 to its stop')
+    for mark, stop, target, side in ((None, 9, 12, 1), (float('nan'), 9, 12, 1), (12.5, 9, 12, 1), (8.0, 9, 12, 1), (0.1, 9, 12, 1)):
+        assert cli._odds_from_here(mark, stop, target, side) is None
+
+
+def test_a_trailing_stop_and_a_stop_alone_say_nothing_of_it(command):  # noqa: F811
+    for argv in (('AUDIT', '--trail', '5', '--take-profit', '12'), ('AUDIT', '--stop', '9')):
+        assert not any('worth holding' in note for note in command.protect(*argv).get('notes', []))
+
+
 def test_a_second_pair_replaces_the_first_whole(command):  # noqa: F811
     """A stop that is moved up keeps a target: this is what it is for."""
     first = command.protect(*PAIR)

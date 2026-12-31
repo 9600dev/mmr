@@ -4919,6 +4919,17 @@ def _odds_of(mmr, args, spec, quantity, snapshot, fee) -> Dict[str, Any]:
     return odds
 
 
+def _odds_from_here(mark: Optional[float], stop: float, target: float, side: int) -> Optional[str]:
+    """What a holding has before it once its stop and its target were placed anew; ``side``: 1 for a long one. Two desks of 2026-12-30 pulled a
+    target closer "to be within reach" and left the stop: CSL had 0.69 to gain and 0.74 to lose from there, and the fee of the exit."""
+    from trader.triggers.risk_budget import chance_needed
+    if not mark or not math.isfinite(mark) or not (target - mark) * side > 0 or not (mark - stop) * side > 0:
+        return None
+    gain, loss = abs(target - mark), abs(mark - stop)
+    return (f'from {mark:.6g}, where IB has it now, it has {gain:.4g} to its target and {loss:.4g} to its stop: to be worth holding it needs a chance of '
+            f'{chance_needed(gain, loss, 0.0):.0%} to get there first, and more by the cost of the exit')
+
+
 def _odds_in_words(odds: Dict[str, Any]) -> str:
     if 'gain_at_target' not in odds:
         return f'Odds: needs a chance of {odds["chance_needed_pct"]:g}% to come out even'
@@ -7741,6 +7752,9 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             why = not_placed or '; '.join(said)
             second['message'] = (f'the target of {figure_in_full(target)} was NOT placed: {why}' + ('' if refused else '. The stop works without it')
                                  + f'; the whole command again asks for both')
+    if second is not None and second['success'] and order_type == 'STP' and not refused:
+        from_here = _odds_from_here(mark, value, second['price'], 1 if args.action == 'SELL' else -1)
+        held_notes = [*held_notes, from_here] if from_here else held_notes
     if _json_mode:
         document = {'success': ok,
                     'order_id': order_id,
