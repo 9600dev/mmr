@@ -643,6 +643,14 @@ class _Desk:
     def next_call(self, new: bool) -> Dict[str, Any]:
         return wait_for_call(self.client, self.agent, 60.0 if new else 0.0, None, '', new)
 
+    def out_of_reach(self) -> str:
+        status = desk_trades.ask(['status'])
+        status = status.get('data', status) if isinstance(status, dict) else {}
+        if not isinstance(status, dict):
+            return ''
+        return ('trader_service does not answer' if status.get('connected') is False else
+                'MMR is cut off from IBKR' if status.get('ib_upstream_connected') is False else '')
+
     def in_full(self, call: Dict[str, Any]) -> Dict[str, Any]:
         with ThreadPoolExecutor(2) as beside:
             stands = beside.submit(_account) if self.with_account else None

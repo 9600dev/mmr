@@ -209,3 +209,34 @@ def test_today_a_status_that_cannot_be_read_is_not_a_loss():
     on and the server (or the next RPC's own error) answers."""
     answer, _ = _check(_unanswered)
     assert answer is None
+
+
+# --- what is said to do about it (2026-12-31) ----------------------------------------------------------------------------------------
+# The internet of the machine was gone. Every command said "Restart IB Gateway: docker compose restart ib-gateway"; `mmr status` said it
+# too, and two lines further down that a restart, also one made by hand, could not log in.
+
+def _said(argv, flag, **answers):
+    sdk = RecordingSdk(check_ib_upstream=flag, **answers)
+    return run_mmr(list(argv), sdk), {call.name for call in sdk.acted}
+
+
+@pytest.mark.parametrize('argv', [('glance', 'KR'), ('market-hours', 'KR'), ('fees', '--proposal', '7')])
+def test_the_internet_is_asked_about_before_a_restart_is_named(argv):
+    """The last two waited half a minute and ten seconds for an answer of IB that could not come."""
+    result, asked_of_the_sdk = _said(argv, LOST)
+    assert REFUSAL in result.flat
+    assert result.flat.index('Is the internet there?') < result.flat.index('docker compose restart ib-gateway')
+    assert result.returncode == 1 and not asked_of_the_sdk & {'trading_hours', 'fee_preview_of', 'glance'}
+    document = json.loads(_said(('--json', *argv), LOST)[0].stdout)
+    assert document['error'] is True and document['hint'].startswith('Is the internet there?')
+
+
+@pytest.mark.parametrize('argv, asked', [(('market-hours', '--sessions'), None), (('fees', '11'), 'order_fees'), (('market-hours', 'KR'), 'trading_hours')])
+def test_what_does_not_need_ibkr_is_answered_without_it(argv, asked):
+    result, asked_of_the_sdk = _said(argv, None if asked == 'trading_hours' else LOST)
+    assert REFUSAL not in result.flat and (asked is None or asked in asked_of_the_sdk)
+
+
+@pytest.mark.parametrize('said, code', [({'fee': 2.87, 'currency': 'CAD'}, 0), ({'why': 'TimeoutError: no reply'}, 1)])
+def test_a_fee_that_is_not_known_is_no_success(said, code):
+    assert _said(('fees', '--proposal', '7'), None, fee_preview_of=said)[0].returncode == code

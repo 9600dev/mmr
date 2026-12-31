@@ -276,6 +276,7 @@ class Desk(Protocol):
     gate: Optional[gate.Gate]                # of the call that is being made: it is told that they are
 
     def next_call(self, new: bool) -> Dict[str, Any]: ...
+    def out_of_reach(self) -> str: ...           # why nothing can be asked of IBKR or sent to it now; '' when it can, or nobody knows
     def in_full(self, call: Dict[str, Any]) -> Dict[str, Any]: ...
     def begin(self, call: int) -> bool: ...
     def finish(self, call: int, outcome: str) -> None: ...
@@ -345,6 +346,11 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
                 if not _fits(journal.spent(clock(), but=name), options):
                     once('a call that was handed over before waits for the money of another day')
                     sleep(60)
+                    continue
+                if away := desk.out_of_reach():
+                    # A last call of the day that closes what is open was made into nothing: every close was refused, and the desk was over.
+                    once(f'{away}: call {call["call"]} waits until it is back')
+                    sleep(10)
                     continue
                 call = desk.in_full(call)
                 # Written down with what it may cost, and then begun at the service: from here on it is not fresh to anybody else.

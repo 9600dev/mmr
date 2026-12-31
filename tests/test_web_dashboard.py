@@ -471,6 +471,18 @@ def test_the_page_says_that_the_daily_loss_refuses_every_opening(client, monkeyp
     assert ('Every new position is refused' in page) is said and ('-2,345.67' in page) is said
 
 
+@pytest.mark.parametrize('status, said', [
+    ({'connected': True, 'ib_upstream_connected': False, 'ib_upstream_down_s': 2510.0}, 'Cut off from IBKR for 42 minutes: prices, positions and results'),
+    ({'connected': True, 'ib_upstream_connected': False}, 'Cut off from IBKR: prices, positions and results'),
+    ({'connected': True, 'ib_upstream_connected': True}, None), ({'connected': False, 'ib_upstream_connected': False}, None), ({}, None)])
+def test_a_page_of_old_figures_says_that_it_is_one(client, status, said):
+    """2026-12-31: 40 minutes without IBKR, and the page had its figures and `No active risk warnings`."""
+    c, fake = client
+    fake.status = lambda: status
+    text = ' '.join(c.get('/').text.split())
+    assert said in text if said else 'Cut off from IBKR' not in text
+
+
 @pytest.mark.parametrize('sanitizer', [True, False], ids=['nh3', 'without nh3'])
 @pytest.mark.parametrize('text', ['<img src="http://203.0.113.9/p.png">', '![chart](http://203.0.113.9/p.png)', '<IMG SRC=//203.0.113.9/p.png>'])
 def test_a_proposal_cannot_make_the_operator_s_browser_fetch_an_image(client, monkeypatch, sanitizer, text):

@@ -3645,6 +3645,27 @@ def dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
         console._file, console.stderr = prev_file, prev_stderr
 
 
+# On 2026-12-31 the internet of the machine was gone, and every command said to restart the gateway: that logs it out of a session it
+# cannot log in to again, and on a live account asks for a telephone. The watchdog held the same restart back for that reason.
+_CUT_OFF_ADVICE = ('Is the internet there? Without it a restart of the gateway cannot log in. `mmr status` says what its watchdog will do',
+                   'The gateway\'s screen: vnc://localhost:5901',
+                   'With the internet there and the gateway still cut off: docker compose restart ib-gateway')
+
+
+def _cut_off_from_ibkr(mmr: MMR) -> bool:
+    """Whether the gateway has lost IBKR. It is said then, and what was asked for is not sent."""
+    upstream_err = mmr.check_ib_upstream()
+    if not upstream_err:
+        return False
+    if _json_mode:
+        print(_json_dumps({'error': True, 'message': f'IB Gateway is not connected to IBKR servers: {upstream_err}', 'hint': '. '.join(_CUT_OFF_ADVICE)}))
+    else:
+        console.print(f'[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n[dim]{escape(str(upstream_err))}[/dim]\n')
+        for line in _CUT_OFF_ADVICE:
+            console.print(escape(line), soft_wrap=True)
+    return True
+
+
 def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     global _json_mode
     _json_mode = getattr(args, 'json', False)
@@ -3694,23 +3715,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     if cmd in ('snapshot', 'snap', 'snapshot-batch') and _effective_snapshot_source(args) != 'ib':
         _bypass_ib_check = True
 
-    if cmd in _ib_commands and not _bypass_ib_check:
-        upstream_err = mmr.check_ib_upstream()
-        if upstream_err:
-            if _json_mode:
-                print(_json_dumps({
-                    'error': True,
-                    'message': f'IB Gateway is not connected to IBKR servers: {upstream_err}',
-                    'hint': 'Check IB Gateway via VNC (vnc://localhost:5901) or restart it with: docker compose restart ib-gateway',
-                }))
-            else:
-                console.print(
-                    f'[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n'
-                    f'[dim]{escape(str(upstream_err))}[/dim]\n\n'
-                    f'Check IB Gateway via VNC: [cyan]vnc://localhost:5901[/cyan]\n'
-                    f'Restart IB Gateway:       [cyan]docker compose restart ib-gateway[/cyan]'
-                )
-            return True
+    if cmd in _ib_commands and not _bypass_ib_check and _cut_off_from_ibkr(mmr):
+        return True
 
     try:
         if cmd in ('portfolio', 'p'):
@@ -4289,9 +4295,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             if not _json_mode and not result.get('ib_upstream_connected', True):
                 console.print(
                     f'\n[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n'
-                    f'[dim]{escape(str(result.get("ib_upstream_error", "")))}[/dim]\n'
-                    f'Check VNC: [cyan]vnc://localhost:5901[/cyan]  |  '
-                    f'Restart: [cyan]docker compose restart ib-gateway[/cyan]'
+                    f'[dim]{escape(str(result.get("ib_upstream_error", "")))}[/dim]\n' + escape('\n'.join(_CUT_OFF_ADVICE)), soft_wrap=True
                 )
             if not _json_mode and result.get('connected'):
                 for line in gateway_recovery_status_lines(result.get('gateway_recovery')):
@@ -4306,6 +4310,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             _handle_diagnose(mmr, args)
 
         elif cmd in ('market-hours', 'mh') and args.symbol:
+            if _cut_off_from_ibkr(mmr):
+                return True
             asked, kind = _named_future(mmr, args)
             try:
                 result = mmr.trading_hours(asked, exchange=args.exchange, currency=args.currency, sec_type=kind)
@@ -6456,7 +6462,11 @@ def _fee_in_words(said: dict) -> str:
 
 def _handle_fees(mmr: MMR, args: argparse.Namespace) -> None:
     if args.proposal is not None:
+        if _cut_off_from_ibkr(mmr):
+            return
         said = mmr.fee_preview_of(args.proposal)
+        if 'fee' not in said:
+            _set_exit_code(1)
         if _json_mode:
             print_dict({'proposal': args.proposal, **said}, title=f'Fee of proposal #{args.proposal}')
         else:

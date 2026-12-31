@@ -629,7 +629,8 @@ class IBAIORx():
         some = [self._streaming_contracts[key] for key in keys if key in self._streaming_contracts]
         with asked_for(MANY):
             self._resubscribe_market_data(some)
-        return [contract.symbol or str(contract.conId) for contract in some]
+        held = {item.contract.conId: item.contract.symbol for item in self.ib.portfolio()}      # a stream was often asked for by its number alone
+        return [contract.symbol or held.get(contract.conId) or str(contract.conId) for contract in some]
 
     # IB looks at the market-data type when it SERVES a request, not when the request arrives: 0.3 s later for one,
     # 0.8 s for the last of three (paper gateway, 2026-12-23). The type was put back to live in the same breath, so

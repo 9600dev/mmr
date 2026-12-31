@@ -163,6 +163,8 @@ def test_only_those_are_cancelled_and_asked_for_behind_the_orders(rx):
     rx._cancel_stream_quietly = lambda contract: said.append(('cancel', contract.conId, rank.get()))
     rx.ib.reqMktData = lambda **asked: said.append(('ask', asked['contract'].conId, rank.get()))
     rx._contracts_source.call_event_subscriber_sync = lambda fn, asend_result=False: fn()
+    rx._streaming_contracts[4] = Contract(conId=4)                  # asked for by its number alone, as what is held is
+    rx.ib.portfolio = lambda: [SimpleNamespace(contract=Contract(conId=4, symbol='LEN'))]
     assert rx.renew_some_streams([1, 99, 4]) == ['KR', 'LEN']       # 99 has ended since
     assert said == [('cancel', 1, MANY), ('ask', 1, MANY), ('cancel', 4, MANY), ('ask', 4, MANY)]
     said.clear()

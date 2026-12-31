@@ -37,6 +37,7 @@ class _Desk:
         self.calls, self.clock, self.begun, self.finished, self.asked_at = list(calls), clock, [], [], []
         self.lost, self.gate, self.lost_answers = '', None, {'begin': 0, 'finish': 0}
         self.open = None
+        self.away = []
 
     def next_call(self, new):
         self.asked_at.append((self.clock(), new))
@@ -48,6 +49,9 @@ class _Desk:
             self.open = self.calls.pop(0)
             return self.open
         return {'call': None, 'watching': [], 'still_waiting': len(self.calls)}
+
+    def out_of_reach(self):
+        return self.away.pop(0) if self.away else ''
 
     def in_full(self, call):
         return {**call, 'now': f'it is {self.clock():.0f}', 'attached': {'orders': {'data': []}}}
@@ -127,6 +131,36 @@ def test_a_call_that_failed_is_not_made_again_and_three_in_a_row_end_it(run, har
 
 
 # ── once, and only once ──────────────────────────────────────────────────────
+
+def test_while_ibkr_is_out_of_reach_a_call_waits_and_then_it_is_made_once(run):
+    """2026-12-31: half an hour without internet to IBKR, and with one to the LLM. The last call of a desk, which closes what it holds, would
+    have been refused every close and been over."""
+    desk, slept = _Desk([_call(1), _call(2)]), []
+    desk.away = ['MMR is cut off from IBKR'] * 3
+    ran = run([], desk=desk, sleep=slept.append)
+    assert ran.begun == [1, 2] and ran.finished == [(1, 'left it'), (2, 'left it')] and len(ran.prompts) == 2 and slept == [10, 10, 10]
+    assert ran.said[0] == 'MMR is cut off from IBKR: call 1 waits until it is back' and sum('waits until' in line for line in ran.said) == 1
+    assert 'only_reduces' not in _said(ran.prompts[0])                      # it was never begun: with all of its rights
+
+
+def test_what_is_known_of_a_call_is_told_also_while_ibkr_is_out_of_reach(run):
+    """It was made, and the service did not hear how it ended: that needs nobody at IBKR."""
+    desk = _Desk([_call(1)])
+    desk.lost_answers['finish'] = 1
+    desk.away = ['', 'MMR is cut off from IBKR', 'MMR is cut off from IBKR']
+    assert run([], desk=desk).finished == [(1, 'left it')] and desk.away == ['MMR is cut off from IBKR'] * 2
+
+
+@pytest.mark.parametrize('status, away', [
+    ({'data': {'connected': True, 'ib_upstream_connected': True}}, ''), ({'data': {'connected': True, 'ib_upstream_connected': False}}, 'MMR is cut off from IBKR'),
+    ({'connected': True, 'ib_upstream_connected': False}, 'MMR is cut off from IBKR'), ({'data': {'connected': False}}, 'trader_service does not answer'),
+    ({'success': False, 'message': 'no answer within 40 s'}, ''), ({'data': []}, ''), (None, '')])
+def test_out_of_reach_is_what_the_trader_states(monkeypatch, status, away):
+    """What cannot be read holds nothing up: the call is made as it always was."""
+    from trader.triggers import cli as triggers_cli
+    monkeypatch.setattr(triggers_cli.desk_trades, 'ask', lambda words: status if words == ['status'] else pytest.fail('asked'))
+    assert triggers_cli._Desk('me', SimpleNamespace(reader='wait:x'), None).out_of_reach() == away
+
 
 def test_a_call_whose_answer_was_lost_is_simply_made(run):
     """It came as `again`, and was closed as UNKNOWN: nobody had acted on it and nobody ever did."""

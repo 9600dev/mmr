@@ -117,6 +117,7 @@ def test_the_scan_that_is_asked_for_is_the_one_that_is_told(monkeypatch):
 
 def test_the_hours_of_a_city_are_among_those_of_every_market(monkeypatch):
     sdk = MagicMock()
+    sdk.check_ib_upstream.return_value = None
     sdk.trading_hours.side_effect = ValueError('Could not resolve symbol: Tokyo')
     said = []
     monkeypatch.setattr(mmr_cli, 'print_status', lambda text, *_, **__: said.append(str(text)))

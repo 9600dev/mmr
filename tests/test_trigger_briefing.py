@@ -372,6 +372,9 @@ class _Desk:
     def next_call(self, new):
         return self.call if not self.finished else {'call': None, 'watching': [], 'still_waiting': 0}
 
+    def out_of_reach(self):
+        return ''
+
     def in_full(self, call):
         return {**call, 'account': _facts()}
 

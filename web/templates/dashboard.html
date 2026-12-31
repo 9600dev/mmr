@@ -132,6 +132,7 @@
 <main>
 
   {% if status and status.connected is sameas false %}<p class="banner err">Trader disconnected. Account data may be unavailable.</p>{% endif %}
+  {% if status and status.connected is not sameas false and status.ib_upstream_connected is sameas false %}<p class="banner err">Cut off from IBKR{% if status.ib_upstream_down_s is number %} for {{ num(status.ib_upstream_down_s / 60, 0) }} minutes{% endif %}: prices, positions and results on this page are those of before. Nothing can be sent; the stops and targets that work at IBKR remain. Is the internet there?</p>{% endif %}
   {% set loss = status.daily_loss_refuses_openings if status else none %}
   {% if loss and loss.daily_pnl is number and loss.max_daily_loss is number %}<p class="banner err">Every new position is refused: IB puts the account at {{ num(loss.daily_pnl) }} for the day, past max_daily_loss {{ num(loss.max_daily_loss, 0) }}. Exits still go out.</p>{% endif %}
   <!-- Currencies -->
