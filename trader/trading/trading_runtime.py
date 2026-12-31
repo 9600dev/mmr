@@ -77,7 +77,7 @@ from trader.trading.executioner import EXCHANGE_RATES_UNREADABLE, exchange_rates
 from trader.trading.executioner import _order_words, order_left_working_line
 from trader.trading.executioner import POSITION_UNREAD, OpeningPositionUnreadError
 from trader.trading.executioner import take_cuts, value_of_an_opening
-from trader.trading.portfolio import Portfolio
+from trader.trading.portfolio import as_last_told, Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
 from decimal import Decimal
 from typing import Any, Callable, cast, Dict, Iterator, List, NamedTuple, Optional, Tuple, Union
@@ -12498,6 +12498,15 @@ class Trader():
             else:
                 return float('nan')
 
+        def last_told(item: PortfolioItem) -> Tuple[float, float, float]:
+            try:
+                key, row_at = str((item.account, item.contract.conId)), self.portfolio.told_at.get((item.account, item.contract.conId))
+                live_at = self.pnl.cache_last_updated.get(key)
+                return as_last_told(item, self.pnl.cache.get(key), live_at is not None and row_at is not None and live_at >= row_at)
+            except Exception as ex:             # an exit asks for these rows as well: they are given, whatever is wrong with the other
+                logging.log(TRACE, 'the row of %s is given as it is: %s', getattr(item.contract, 'symbol', '?'), _named(ex))
+                return num(item.marketPrice), num(item.marketValue), num(item.unrealizedPNL)
+
         # Source of truth: always ask ib_async's ib.portfolio() directly.
         # The old path read from self.portfolio (our Portfolio cache), which
         # is populated by the updatePortfolioEvent observer — if that
@@ -12527,15 +12536,16 @@ class Trader():
         for portfolio_item in portfolio_items:
             # PortfolioSummary is MMR's own float record and what crosses RPC
             # to every reader of the book; ib_async 3 holds these as Decimal.
+            price, value, unrealized = last_told(portfolio_item)
             summary.append(PortfolioSummary(
                 contract=portfolio_item.contract,
                 position=num(portfolio_item.position),
-                marketValue=num(portfolio_item.marketValue),
+                marketValue=value,
                 averageCost=num(portfolio_item.averageCost),
-                unrealizedPNL=num(portfolio_item.unrealizedPNL),
+                unrealizedPNL=unrealized,
                 realizedPNL=num(portfolio_item.realizedPNL),
                 account=portfolio_item.account,
-                marketPrice=num(portfolio_item.marketPrice),
+                marketPrice=price,
                 dailyPNL=find_pnl_or_nan(portfolio_item.account, portfolio_item.contract)
             ))
         return summary
