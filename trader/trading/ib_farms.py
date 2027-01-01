@@ -197,8 +197,9 @@ class QuotesGone:
     and an hour later nine of them had told of trades alone. Cancelled and asked for again they had bid and ask within a second. After
     a cut that was made on purpose, an hour later, no stream had lost its quote: it does not follow from the outage which ones do.
     A stream that trades has both, so what is wrong shows without knowing why: a new trade, seen at two looks that found no
-    quote; or new trades at ``STILL`` looks in a row and the quote with its sizes the same at each. The second can be true of a
-    thin name: what is asked for in vain waits twice as long each time."""
+    quote; or new trades at ``STILL`` looks in a row, each of them beyond a quote that stays the same with its sizes. That it
+    stays the same is no sign: after the close LEN had 65 quotes in 90 minutes and 188 trades, all of them inside, and on its
+    first evening this asked 180 times for streams that were well. What is asked for in vain waits twice as long each time."""
     STILL = 4
     PAUSE_S, LONGEST_PAUSE_S = 60.0, 1800.0
 
@@ -219,8 +220,10 @@ class QuotesGone:
                 seen.quote, seen.still, seen.asked, seen.not_before = quote, 0, 0, 0.0
             elif (quote is None) is not seen.gone:
                 seen.still = 0
-            elif traded:
+            elif traded and (quote is None or self._beyond(quote, trade)):
                 seen.still += 1
+            elif traded:
+                seen.still = 0
             seen.gone, seen.trade = quote is None, trade or seen.trade
             if seen.still >= (1 if seen.gone else self.STILL) and now >= seen.not_before:
                 seen.asked += 1
@@ -228,6 +231,15 @@ class QuotesGone:
                 self._begins(seen)
                 due[key] = seen.asked
         return due
+
+    @staticmethod
+    def _beyond(quote: Tuple[Optional[float], ...], trade: Told) -> bool:
+        """Was it traded under the bid or over the ask, by more than the two are apart (or a thousandth, where there is one of them)?"""
+        bid, ask, last = quote[0], quote[1], trade[0] if trade is not None else None
+        if last is None:
+            return False
+        room = ask - bid if bid is not None and ask is not None else abs(last) / 1000
+        return bid is not None and last < bid - room or ask is not None and last > ask + room
 
     def all_asked(self) -> None:
         """Every stream begins anew: what it told before says nothing about it."""

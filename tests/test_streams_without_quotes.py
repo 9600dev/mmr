@@ -24,8 +24,9 @@ def _looks(watch, told, key=8908, began=0.0):
     return [(began + n * 30.0, due[key]) for n, each in enumerate(told) if (due := watch.look(began + n * 30.0, {key: each}))]
 
 
-def _trades(quote, count, first=0):
-    return [(quote, (10.05, float(first + n))) for n in range(count)]
+def _trades(quote, count, first=0, last=9.5):
+    """A new trade at each look, far under the quotes A and B."""
+    return [(quote, (last, float(first + n))) for n in range(count)]
 
 
 def test_nine_of_nineteen_are_asked_for_again_a_minute_after_the_outage():
@@ -48,11 +49,14 @@ def test_what_stays_dark_is_asked_for_less_and_less_often_and_never_given_up():
 
 
 @pytest.mark.parametrize('told', [
-    _trades(None, 1) + [(None, (10.05, 0.0))] * 50,                 # closed: no quote and no trade either
+    _trades(None, 1, last=10.05) + [(None, (10.05, 0.0))] * 50,                 # closed: no quote and no trade either
     [(None, None)] * 50,                                            # nothing was ever told
     [(A, None)] * 50,                                               # a pair, a metal: no trades
     [(A, (10.05, 1.0))] * 50,                                       # nothing happens
     [((10.0, 10.1, 3.0, float(n % 2)), (10.05, float(n))) for n in range(50)],
+    _trades(A, 50, last=10.05), _trades(A, 50, last=10.1), _trades(A, 50, last=9.91), _trades(A, 50, last=10.19),      # it stands, and is right: inside, or a spread beyond
+    (_trades(A, 3) + _trades(A, 1, 3, last=10.05)) * 10,            # every fourth trade is inside
+    _trades((10.0, None, 3.0, None), 50, last=12.0), _trades((None, 10.1, None, 4.0), 50, last=9.0), _trades((10.0, None, 3.0, None), 50, last=9.995),
     (_trades(A, 4) + _trades(B, 4)) * 5,                            # it moves at every fourth look
     [(None, (10.05, 1.0)), (A, (10.05, 2.0))] * 25])                # no quote at one look, and at the next it is there
 def test_what_is_well_or_silent_is_left_alone(told):
@@ -64,6 +68,27 @@ def test_a_quote_that_stands_still_while_it_is_traded():
     asked = _looks(QuotesGone(), _trades(A, 40))
     assert asked[0] == (120.0, 1) and [turn for _, turn in asked] == list(range(1, len(asked) + 1))
     assert _looks(QuotesGone(), _trades((10.0, None, 3.0, None), 5)) == [(120.0, 1)]            # one side is a quote
+    assert _looks(QuotesGone(), _trades((None, 9.0, None, 4.0), 5)) == [(120.0, 1)]
+    assert _looks(QuotesGone(), _trades(A, 5, last=10.21)) == [(120.0, 1)] and _looks(QuotesGone(), _trades((10.0, 10.0, 1.0, 1.0), 5, last=9.99)) == [(120.0, 1)]
+
+
+def test_cat_that_morning():
+    """585.31 to 586.70 for three hours, and traded down to 574.75."""
+    told = [((585.31, 586.70, 2.0, 1.0), (585.0 - 0.2 * n, 1000.0 + n)) for n in range(50)]
+    assert _looks(QuotesGone(), told)[0] == (270.0, 1)                     # at 583.80 it was more than the 1.39 between them under the bid: the seventh look
+
+
+def test_an_evening_after_the_close():
+    """Names as they were traded after the close of 2026-12-31: a quote for minutes, and odd lots inside it. 46 times in 90 minutes eight of them were asked for."""
+    import random
+    drawn, told, quote, volume = random.Random(5), [], (60.0, 60.4, 1.0, 2.0), 0.0
+    for look in range(480):
+        if drawn.random() < 0.15:
+            bid = 60.0 + drawn.randint(-8, 8) / 20
+            quote = (bid, bid + drawn.choice([0.1, 0.4, 1.0]), float(drawn.randint(1, 5)), float(drawn.randint(1, 5)))
+        volume += drawn.random() < 0.8
+        told.append((quote, (round(drawn.uniform(quote[0], quote[1]), 2), volume)))
+    assert _looks(QuotesGone(), told) == []
 
 
 def test_the_old_quote_said_once_more_is_no_quote_and_a_new_one_is():
