@@ -3652,13 +3652,19 @@ _CUT_OFF_ADVICE = ('Is the internet there? Without it a restart of the gateway c
                    'With the internet there and the gateway still cut off: docker compose restart ib-gateway')
 
 
+_CUT_OFF_CALLED = ('Nothing was sent. Do not wait for it: end this call and say what is still to be closed, cancelled or protected. '
+                   'You are called again for that when the connection is back')
+
+
 def _cut_off_from_ibkr(mmr: MMR) -> bool:
     """Whether the gateway has lost IBKR. It is said then, and what was asked for is not sent."""
     upstream_err = mmr.check_ib_upstream()
     if not upstream_err:
         return False
     if _json_mode:
-        print(_json_dumps({'error': True, 'message': f'IB Gateway is not connected to IBKR servers: {upstream_err}', 'hint': '. '.join(_CUT_OFF_ADVICE)}))
+        # `cut_off`: nothing was sent. The gate of a called LLM writes it down, and its runner makes the call again (triggers/runner.py).
+        print(_json_dumps({'error': True, 'cut_off': True, 'message': f'IB Gateway is not connected to IBKR servers: {upstream_err}',
+                           'hint': _CUT_OFF_CALLED if os.environ.get('MMR_TRIGGER_CALL') else '. '.join(_CUT_OFF_ADVICE)}))
     else:
         console.print(f'[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n[dim]{escape(str(upstream_err))}[/dim]\n')
         for line in _CUT_OFF_ADVICE:

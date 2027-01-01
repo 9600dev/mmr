@@ -150,11 +150,13 @@ def keep(directory: Path, number: int, words: List[str]) -> None:
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             status = None
-    said = ''
+    said, cut_off = '', False
     with contextlib.suppress(Exception):                     # how it ended is written down, whatever its words are; and not of an answer that takes long to look through
         if all((directory / f'{number}.{name}').stat().st_size < 1_000_000 for name in ('out', 'err')):
-            said = next((text[:500] for name in ('out', 'err') if (text := answer_of(directory, number, name=name))), '')
-    Actions(directory).write(number, status=status, answer=said)
+            whole = next((text for name in ('out', 'err') if (text := answer_of(directory, number, name=name))), '')
+            said = whole[:500]
+            cut_off = status != 0 and (told := json.loads(whole)) is not None and isinstance(told, dict) and told.get('cut_off') is True
+    Actions(directory).write(number, status=status, answer=said, **({'cut_off': True} if cut_off else {}))      # IBKR was out of reach: nothing was sent
 
 
 def answer_of(directory: Path, number: int, most: int = 0, name: str = '') -> str:
@@ -242,7 +244,7 @@ def _carry_out(directory: Path, actions: Actions, said: Tuple[str, Optional[str]
         # A trigger that this call sets asks for no more than this call may do: or it could wake one that repeats the purchase.
         keeper = subprocess.Popen([sys.executable, '-m', 'trader.triggers.gate', 'keep', str(directory), str(number), *words], stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                                  env={**os.environ, **({'MMR_TRIGGER_ONLY_REDUCES': '1'} if only_reduces else {})})
+                                  env={**os.environ, 'MMR_TRIGGER_CALL': '1', **({'MMR_TRIGGER_ONLY_REDUCES': '1'} if only_reduces else {})})
     # From here on it was run, whatever else fails: what came of it is what its keeper wrote down, and nothing else is said of it.
     try:
         with contextlib.suppress(OSError):

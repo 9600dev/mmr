@@ -147,13 +147,116 @@ def test_what_is_known_of_a_call_is_told_also_while_ibkr_is_out_of_reach(run):
     """It was made, and the service did not hear how it ended: that needs nobody at IBKR."""
     desk = _Desk([_call(1)])
     desk.lost_answers['finish'] = 1
-    desk.away = ['', 'MMR is cut off from IBKR', 'MMR is cut off from IBKR']
+    desk.away = ['', '', 'MMR is cut off from IBKR', 'MMR is cut off from IBKR']        # before it and after it, and then its end is told
     assert run([], desk=desk).finished == [(1, 'left it')] and desk.away == ['MMR is cut off from IBKR'] * 2
+
+
+# ── IBKR is lost in the middle of a call (2026-12-31) ─────────────────────────
+# A last call of the day closes what the desk holds. Every close of it was refused, it ended as if all was well, and with it the desk.
+
+CUT = 'MMR is cut off from IBKR'
+
+
+def _desk_that_loses_it(tmp_path, what=(), said='could not close NVDA', times=1):
+    """An LLM that runs ``what`` (command, acts, status, was it refused for want of IBKR) in each of its first ``times`` calls, and ends."""
+    tools, made = [], []
+
+    def argv(_options, tool, directory):
+        tools.append(tool[5:])
+        made.append(directory)
+        if len(made) <= times:
+            for number, (command, acts, status, cut) in enumerate(what, 1):
+                gate.Actions(directory).write(number, command=command, acts=acts)
+                gate.Actions(directory).write(number, status=status, answer='x', **({'cut_off': True} if cut else {}))
+        return ['sh', '-c', f'cat >/dev/null; echo "OUTCOME: {said if len(made) <= times else "closed NVDA"}"']
+    return runner.Harness(argv, runner._read_text), tools
+
+
+def test_a_call_in_which_ibkr_was_lost_is_made_again_to_close_what_it_left(run, tmp_path):
+    harness, tools = _desk_that_loses_it(tmp_path, [('approve 223', True, 0, False), ('close NVDA --yes', True, 1, True)])
+    desk, slept = _Desk([_call(1, ask='Last call: close everything'), _call(2)]), []
+    desk.away = ['', CUT, CUT]                                      # there when it began; the gate saw it go; and twice not back yet
+    ran = run([], harness, desk=desk, sleep=slept.append)
+    assert ran.finished == [(1, 'closed NVDA'), (2, 'closed NVDA')] and slept == [10, 10] and tools == [[], ['only-reduces'], []]
+    again = _said(ran.prompts[1])
+    assert again['lost_ibkr'] is True and again['it_said'] == 'MMR was cut off from IBKR in this call. could not close NVDA' and again['it_ran'] == ['approve 223', 'close NVDA --yes [failed]']
+    assert 'connection to IBKR was lost' in again['only_reduces'] and again['signals'][0]['ask'] == 'Last call: close everything'
+    assert 'carry out what `ask` wants closed' in ran.prompts[1].partition('\n{')[0]
+    assert 'lost_ibkr' not in _said(ran.prompts[0]) and 'only_reduces' not in _said(ran.prompts[2])
+    assert sum('was cut off from IBKR in this call' in line and 'made again' in line for line in ran.said) == 1
+
+
+def test_it_is_made_again_also_where_no_command_was_refused(run, tmp_path):
+    """The order was on its way when it went: the gate knows of an answer that did not come, and MMR says at the end that it is cut off."""
+    harness, tools = _desk_that_loses_it(tmp_path, [('close NVDA --yes', True, None, False)])
+    desk = _Desk([_call(1)])
+    desk.away = ['', CUT]
+    ran = run([], harness, desk=desk)
+    assert ran.finished == [(1, 'closed NVDA')] and tools == [[], ['only-reduces']] and _said(ran.prompts[1])['it_ran'] == ['close NVDA --yes [what it did is not known]']
+
+
+def test_one_that_ran_out_of_time_meanwhile_is_made_again_too_and_is_no_failure(run, tmp_path):
+    harness, _ = _desk_that_loses_it(tmp_path, [('orders', False, 1, True)])
+    slow = runner.Harness(lambda *given: (line := harness.argv(*given)) and (['sh', '-c', 'sleep 30'] if len(list((tmp_path / 'me' / 'calls').iterdir())) == 1 else line), runner._read_text)
+    ran = run([_call(1)], slow, time_s=0.5)
+    assert ran.status == 0 and ran.finished == [(1, 'closed NVDA')] and 'stopped after 0.5 s' in _said(ran.prompts[1])['it_said']
+
+
+def test_a_line_that_comes_and_goes_is_followed_and_then_said_loudly(run, tmp_path):
+    harness, tools = _desk_that_loses_it(tmp_path, [('close NVDA --yes', True, 1, True)], times=3)
+    ran = run([_call(1)], harness, max_usd_per_day=50.0)
+    assert ran.finished == [(1, 'closed NVDA')] and len(tools) == 4 and _said(ran.prompts[3])['it_ran'] == ['close NVDA --yes [failed]'] * 3
+    harness, tools = _desk_that_loses_it(tmp_path, [('close NVDA --yes', True, 1, True)], times=99)
+    ran = run([_call(9)], harness, max_usd_per_day=50.0)
+    (number, outcome), = ran.finished
+    assert number == 9 and len(tools) == 1 + runner.MADE_AGAIN and outcome.startswith('UNKNOWN: MMR was cut off from IBKR in this call') and 'read `mmr orders` and `mmr portfolio`' in outcome
+
+
+def test_another_runner_makes_it_again_when_the_first_was_stopped_meanwhile(run, tmp_path):
+    harness, _ = _desk_that_loses_it(tmp_path, [('close NVDA --yes', True, 1, True)])
+    desk = _Desk([_call(1)])
+
+    def stopped(_seconds):
+        raise KeyboardInterrupt
+    desk.away = ['', CUT]
+    with pytest.raises(KeyboardInterrupt):
+        run([], harness, desk=desk, sleep=stopped)
+    assert desk.finished == []
+    ran = run([_call(1, again=True, begun=1)], "sh -c 'cat >/dev/null; echo OUTCOME: closed it'")
+    assert ran.finished == [(1, 'closed it')] and _said(ran.prompts[-1])['lost_ibkr'] is True and len(ran.prompts) == 2
+
+
+def test_a_call_that_was_stopped_by_hand_is_over(run, tmp_path, monkeypatch):
+    """Ctrl-C while IBKR is away: whoever did that looks after it."""
+    desk = _Desk([_call(1)])
+    desk.away = ['', CUT]
+
+    def by_hand(*_args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(runner, 'call_harness', by_hand)
+    with pytest.raises(KeyboardInterrupt):
+        run([], desk=desk)
+    assert desk.finished == [(1, 'FAILED: stopped by hand')]
+
+
+@pytest.mark.parametrize('document, status, cut', [
+    ({'error': True, 'cut_off': True, 'message': 'IB Gateway is not connected', 'hint': 'x' * 900}, 1, True), ({'error': True, 'message': 'no such symbol'}, 1, False),
+    ({'data': [], 'cut_off': True}, 0, False), (['cut_off'], 1, False), ('cut_off', 1, False)])
+def test_the_gate_writes_down_that_a_command_was_refused_for_want_of_ibkr(tmp_path, monkeypatch, document, status, cut):
+    """Of the whole answer, and not of the 500 characters that are kept."""
+    real = subprocess.Popen
+    monkeypatch.setattr(gate.subprocess, 'Popen', lambda line, **more: real([sys.executable, '-c', f'import sys; print({json.dumps(document)!r}); sys.exit({status})'], **more))
+    gate.Actions(tmp_path).write(1, command='close NVDA --yes', acts=True)
+    gate.keep(tmp_path, 1, ['close', 'NVDA', '--yes'])
+    (done,) = gate.done_in(tmp_path)
+    assert done['status'] == status and done.get('cut_off', False) is cut
 
 
 @pytest.mark.parametrize('status, away', [
     ({'data': {'connected': True, 'ib_upstream_connected': True}}, ''), ({'data': {'connected': True, 'ib_upstream_connected': False}}, 'MMR is cut off from IBKR'),
     ({'connected': True, 'ib_upstream_connected': False}, 'MMR is cut off from IBKR'), ({'data': {'connected': False}}, 'trader_service does not answer'),
+    ({'data': {'connected': True, 'ib_upstream_connected': True, 'ib_farms_down': ['usfarm', 'ushmds', 'secdefil']}}, 'MMR is cut off from IBKR'),      # a minute before IBKR says so
+    ({'data': {'connected': True, 'ib_upstream_connected': True, 'ib_farms_down': ['usfarm', 'afarm', 'ushmds']}}, ''),
     ({'success': False, 'message': 'no answer within 40 s'}, ''), ({'data': []}, ''), (None, '')])
 def test_out_of_reach_is_what_the_trader_states(monkeypatch, status, away):
     """What cannot be read holds nothing up: the call is made as it always was."""

@@ -265,6 +265,10 @@ class Journal:
         self.lock.close()
 
 
+MADE_AGAIN = 4                               # times at most that a call is made again because IBKR was lost in the one before
+LOST_IN_IT = 'the connection to IBKR was lost while an earlier session had this call, and what that had opened is not opened twice'
+
+
 def run_of(call: Dict[str, Any]) -> str:
     """The name of a call for the journal: with its time, for the numbers begin again with another database."""
     return f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(call["given_at"]))}-{call["call"]}'
@@ -330,14 +334,19 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
                     sleep(0 if room else 60)
                     continue
                 name = run_of(call)
-                before = journal.runs.get(name, {})
+                before, ran_before = journal.runs.get(name, {}), []
+                while before.get('lost_ibkr'):       # while a session had this call: each that had it has a line of its own
+                    ran_before += before.get('commands') or []
+                    call = {**call, 'lost_ibkr': True, 'it_ran': ran_before or 'nothing that is known of', 'it_said': before['outcome'], 'only_reduces': LOST_IN_IT}
+                    name += '-again'
+                    before = journal.runs.get(name, {})
                 # What this runner wrote down counts as well as what the service remembers: a service that was set back to an earlier state knows of no beginning.
                 fresh = call['call'] in unstarted or not (call['begun'] or 'epoch' in before)
-                if not fresh and ('outcome' not in before or before.get('cut_off')):
+                if not fresh and ('epoch' in before or not call.get('lost_ibkr')) and ('outcome' not in before or before.get('cut_off')):
                     ran = acted(gate.done_in(journal.place_of(name)))
                     if 'epoch' in before:
                         journal.write(**{**before, 'cut_off': True, 'outcome': 'UNKNOWN: it was cut off' + (f'. It ran: {"; ".join(ran)}' if ran else ''), 'commands': ran})
-                    call = {**call, 'it_ran': ran or 'nothing that is known of', 'only_reduces': 'an earlier session was given this call and did not come to its end'}
+                    call = {**call, 'it_ran': ran_before + ran or 'nothing that is known of', 'only_reduces': 'an earlier session was given this call and did not come to its end'}
                     name += '-again'
                     before = journal.runs.get(name, {})
                 if 'outcome' in before:              # it was made, and the service did not hear how it ended
@@ -375,11 +384,12 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
             if why and not call.get('only_reduces'):
                 call['only_reduces'] = why
             once(f'call {call["call"]}{"" if fresh else " was cut off, and is looked after"}: ' + '; '.join(what for signal in call['signals'] for what in signal['what']))
-            started, answer, place = clock(), Answer(False, 'stopped by hand'), journal.place_of(name)
+            started, answer, place, ended, lost = clock(), Answer(False, 'stopped by hand'), journal.place_of(name), False, ''
             try:
                 words = briefing.prompt(agent, call, journal.last(), harness.confined, briefing.instructions())
                 gate.leave_note(place, call)
                 answer = call_harness(harness, options, words, place, agent, desk, role, bool(call.get('only_reduces')))
+                ended = not desk.lost
             except (OSError, ValueError) as ex:
                 answer = Answer(False, str(ex) if isinstance(ex, ValueError) else f'{type(ex).__name__}: {ex}')
             finally:                                    # Ctrl-C as well: what was done is written down
@@ -387,11 +397,22 @@ def run(agent: str, harness: Harness, options: Dict[str, Any], directory: Path, 
                 ran = '; '.join(acted(commands))
                 outcome = outcome_of(answer) if answer.ok else f'FAILED: {outcome_of(answer)}' + (f'. It ran: {ran}' if ran else '')
                 say(f'  {outcome}  [{clock() - started:.0f} s' + (f', {answer.cost:.{2 if answer.cost >= 0.1 else 4}f} USD' if answer.cost is not None else '') + ']')
-                over(name, call, outcome, commands, cost=answer.cost, may_cost=options['max_usd'], seconds=round(clock() - started, 1), session=answer.session)
+                if ended:
+                    lost = 'MMR was cut off from IBKR' if any(each.get('cut_off') for each in commands) else desk.out_of_reach()
+                more = {'cost': answer.cost, 'may_cost': options['max_usd'], 'seconds': round(clock() - started, 1), 'session': answer.session}
+                if lost and name.count('-again') < MADE_AGAIN:
+                    # Not told to the service as done: it gives the call again, and that waits until IBKR can be reached.
+                    say(f'  {lost} in this call: it is made again when that is over, to close, cancel and protect')
+                    journal.write(name, call=call['call'], epoch=clock(), at=call.get('now'), outcome=f'{lost} in this call. {outcome}'[:1000], commands=acted(commands), lost_ibkr=True, **more)
+                else:
+                    if lost:
+                        outcome = f'UNKNOWN: {lost} in this call, and in the {MADE_AGAIN} that were to look after it. Something of it can be open: read `mmr orders` and `mmr portfolio`. {outcome}'
+                        say(f'  {outcome[:230]}')
+                    over(name, call, outcome, commands, **more)
                 if budget := options.get('budget'):
                     with contextlib.suppress(Exception):     # the record waits for nobody: what is missing of it is asked for with the next call
                         budget.over(answer.text if answer.ok else '')
-            failures = 0 if answer.ok else failures + 1
+            failures = failures if lost else 0 if answer.ok else failures + 1
         say(f'{failures} calls in a row failed: the runner ends. {directory} has what they said')
         return 1
     finally:

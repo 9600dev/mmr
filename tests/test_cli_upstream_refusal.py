@@ -231,6 +231,14 @@ def test_the_internet_is_asked_about_before_a_restart_is_named(argv):
     assert document['error'] is True and document['hint'].startswith('Is the internet there?')
 
 
+def test_a_called_llm_is_told_to_end_its_call_and_its_runner_that_nothing_was_sent(monkeypatch):
+    """It would wait for it, call by call, until its time was over."""
+    person = json.loads(_said(('--json', 'close', 'F', '--yes'), LOST)[0].stdout)
+    monkeypatch.setenv('MMR_TRIGGER_CALL', '1')
+    called = json.loads(_said(('--json', 'close', 'F', '--yes'), LOST)[0].stdout)
+    assert person['cut_off'] is called['cut_off'] is True and 'You are called again' in called['hint'] and 'You are called again' not in person['hint']
+
+
 @pytest.mark.parametrize('argv, asked', [(('market-hours', '--sessions'), None), (('fees', '11'), 'order_fees'), (('market-hours', 'KR'), 'trading_hours')])
 def test_what_does_not_need_ibkr_is_answered_without_it(argv, asked):
     result, asked_of_the_sdk = _said(argv, None if asked == 'trading_hours' else LOST)

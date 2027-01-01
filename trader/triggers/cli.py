@@ -648,8 +648,12 @@ class _Desk:
         status = status.get('data', status) if isinstance(status, dict) else {}
         if not isinstance(status, dict):
             return ''
-        return ('trader_service does not answer' if status.get('connected') is False else
-                'MMR is cut off from IBKR' if status.get('ib_upstream_connected') is False else '')
+        if status.get('connected') is False:
+            return 'trader_service does not answer'
+        # IBKR's own word for it comes a minute after the farms, or only when the network is back (2026-12-09): one of each kind broken is as much.
+        broken = [str(name) for name in status.get('ib_farms_down') or ()]
+        kinds = {'definitions' if 'secdef' in name else 'history' if 'hmds' in name else 'prices' for name in broken}
+        return 'MMR is cut off from IBKR' if status.get('ib_upstream_connected') is False or len(kinds) == 3 else ''
 
     def in_full(self, call: Dict[str, Any]) -> Dict[str, Any]:
         with ThreadPoolExecutor(2) as beside:

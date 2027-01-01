@@ -73,6 +73,7 @@ End with one line that starts with OUTCOME: and says what you decided and why, i
 - `your_trades`: what one trade and all together may still lose, the trades that you have open, those that have ended since you looked back last, and how your trades have come out so far beside the chances that you gave them.
 - `last_calls`: what your last calls came to, with the commands that they ran.
 - `only_reduces`: if it is there, this call cannot open or enlarge a position, and it says why. When that is because an earlier session was given this same call and did not come to its end, do NOT carry out `ask`: it may have been done. `it_ran` is what is known to have run. Read `orders` and `portfolio`, and put right what that session left half done: protect the position that it opened if that has no stop, close or cancel what should not be there. A trigger that you add then wakes a session that cannot open anything either.
+- `lost_ibkr`: the connection to IBKR was lost while an earlier session had this same call. `it_ran` is what it ran and `it_said` how it ended. It opened what it opened, and could not do the rest: read `orders` and `portfolio`, then carry out what `ask` wants closed, cancelled or protected and is not done yet, and see that every position of this agent that stays has its stop. Nothing is opened in this call, whatever `ask` says.
 '''
 
 # How `mmr` is reached: by the harnesses that have nothing else, and by one that MMR does not confine.
@@ -143,7 +144,7 @@ def prompt(agent: str, call: Dict[str, Any], before: List[Dict[str, Any]], confi
             private.written(f'the {name} of {each.get("trigger")}', str(each.get(name) or ''))
     words = private.without(WORDS.replace('{how}', AS_A_TOOL if confined else AS_A_COMMAND).replace('{costs}', costs()).replace('{agent}', agent)
                             .replace('{owner}', OWNER.replace('{words}', owner) if owner else ''))
-    keys = ('call', 'only_reduces', 'it_ran', 'signals', 'dropped', 'expired', 'attached', 'account', 'your_trades', 'still_waiting', 'watching', 'trouble')
+    keys = ('call', 'only_reduces', 'lost_ibkr', 'it_ran', 'it_said', 'signals', 'dropped', 'expired', 'attached', 'account', 'your_trades', 'still_waiting', 'watching', 'trouble')
     return words + '\n' + json.dumps(private.stripped({
         'now': call['now'], **_time_and_markets(call['now']), **{key: _named(call[key]) if key == 'signals' else call[key] for key in keys if call.get(key)},
         'last_calls': [{key: each[key] for key in ('call', 'at', 'outcome', 'commands') if each.get(key)} for each in before]}), indent=1) + '\n'

@@ -244,9 +244,15 @@ mmr triggers run --as night --with claude --model sonnet          # until nothin
 - **While MMR is cut off from IBKR no call begins.** What fires waits, a line of the
   runner says so, and the call is made when the connection is back, with the data of
   then. Until 2026-12-31 it was made all the same: a last call of the day that closes
-  what a desk holds had every close refused, and the desk was over. A connection that
-  is lost during a call still ends that way: the stops and targets at IBKR remain, and
-  `mmr portfolio` says what is open.
+  what a desk holds had every close refused, and the desk was over.
+- **When the connection is lost during a call, the call is made again**, once it is back:
+  four times at most, and then it is closed as UNKNOWN and said so. The next session is
+  told what ran (`it_ran`) and what the one before said (`it_said`). It carries out what
+  the trigger wanted closed, cancelled or protected, and **cannot open anything**. It is
+  seen by a command that MMR refused because it is cut off (the LLM is told to end its
+  call then), or by MMR being cut off when the call ends. It counts as cut off when IBKR
+  says so, and when market data, history and definitions are all broken, which is a
+  minute earlier. Ctrl-C ends the call for good: who stops a runner looks after it.
 - **Money.** `--max-usd` (2) is what a call may cost and `--max-usd-per-day` (20) what
   24 hours may: a call is taken while `--max-usd` is left of the day, and what fires
   meanwhile waits. Claude stops at the first. Codex does not say what it costs: each of
